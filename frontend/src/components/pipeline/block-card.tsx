@@ -77,51 +77,15 @@ export function BlockCard({ block, displayNumber }: BlockCardProps) {
     toggleBlockDisabled,
     iterationState,
     setOutputHint,
+    selectedBlockId,
+    setSelectedBlockId,
   } = usePipeline()
+  const isSelected = selectedBlockId === block.id
   const { mode: blockLayoutMode } = useBlockLayout()
 
-  const def = getNodeType(block.type)
-  if (!def) return null
-  const blockDef = getBlockDef(block.type)
-
-  const isDisabled = !!block.disabled
-  const state = blockStates.get(block.id)
-  const status = state?.status ?? 'idle'
-  const inputs = getInputsForBlock(block.id)
-  const blockIterState = iterationState?.blockId === block.id ? iterationState : null
-  const sizeClass = SIZE_CLASSES[def.size]
-  const borderColor = SIZE_BORDER_COLORS[def.size]
-  const displayLabel = block.label || def.label
-
-  const requiredInputNames = new Set(
-    def.inputs
-      .filter((port) => port.required !== false)
-      .map((port) => port.name),
-  )
-  for (const binding of blockDef?.bindings ?? []) {
-    if (bindingRequiresUpstream(binding)) {
-      requiredInputNames.add(binding.input)
-    }
-  }
-
-  // Build input source info for each port
-  const inputSourceInfo = def.inputs.map((port) => {
-    const producers = getUpstreamProducers(block.id, canonicalizePortKind(port.kind))
-    const isRequired = requiredInputNames.has(port.name)
-    const selectedSource = block.sources?.[port.name]
-    const isFieldBound = Boolean(blockDef?.bindings?.some((binding) => binding.input === port.name))
-    return { port, producers, isRequired, selectedSource, isFieldBound }
-  })
-
-  // Hide all source selectors when the block has no required inputs (pass-through pattern like HITL)
-  const allInputsOptional = requiredInputNames.size === 0 && def.inputs.length > 0
-  const hasSourceUI = !isDisabled && !allInputsOptional && inputSourceInfo.some(
-    (info) => !info.isFieldBound && (info.producers.length > 1 || (info.producers.length === 0 && info.isRequired)),
-  )
-
-  const isReducedLayout = blockLayoutMode === 'reduced'
-  const isExpandedLayout = blockLayoutMode === 'expanded'
-
+  // Hooks must run on every render in the same order, before any conditional
+  // return. The `def`-dependent logic that used to live before these hooks
+  // got pushed below the `if (!def) return null` guard at the bottom.
   const handleSetOutput = useCallback(
     (portName: string, value: unknown) => {
       setBlockOutput(block.id, portName, value)
@@ -159,13 +123,60 @@ export function BlockCard({ block, displayNumber }: BlockCardProps) {
 
   const [headerActions, setHeaderActions] = useState<ReactNode>(null)
 
+  const def = getNodeType(block.type)
+  const blockDef = getBlockDef(block.type)
+  if (!def) return null
+
+  const isDisabled = !!block.disabled
+  const state = blockStates.get(block.id)
+  const status = state?.status ?? 'idle'
+  const inputs = getInputsForBlock(block.id)
+  const blockIterState = iterationState?.blockId === block.id ? iterationState : null
+  const sizeClass = SIZE_CLASSES[def.size]
+  const borderColor = SIZE_BORDER_COLORS[def.size]
+  const displayLabel = block.label || def.label
+
+  const requiredInputNames = new Set(
+    def.inputs
+      .filter((port) => port.required !== false)
+      .map((port) => port.name),
+  )
+  for (const binding of blockDef?.bindings ?? []) {
+    if (bindingRequiresUpstream(binding)) {
+      requiredInputNames.add(binding.input)
+    }
+  }
+
+  // Build input source info for each port (skip ports flagged `hidden` — they
+  // still route data automatically but don't render a header selector).
+  const inputSourceInfo = def.inputs
+    .filter((port) => !port.hidden)
+    .map((port) => {
+      const producers = getUpstreamProducers(block.id, canonicalizePortKind(port.kind))
+      const isRequired = requiredInputNames.has(port.name)
+      const selectedSource = block.sources?.[port.name]
+      const isFieldBound = Boolean(blockDef?.bindings?.some((binding) => binding.input === port.name))
+      return { port, producers, isRequired, selectedSource, isFieldBound }
+    })
+
+  // Hide all source selectors when the block has no required inputs (pass-through pattern like HITL)
+  const allInputsOptional = requiredInputNames.size === 0 && def.inputs.length > 0
+  const hasSourceUI = !isDisabled && !allInputsOptional && inputSourceInfo.some(
+    (info) => !info.isFieldBound && (info.producers.length > 1 || (info.producers.length === 0 && info.isRequired)),
+  )
+
+  const isReducedLayout = blockLayoutMode === 'reduced'
+  const isExpandedLayout = blockLayoutMode === 'expanded'
+
+  const selectionRing = isSelected ? 'ring-2 ring-emerald-400/70 ring-offset-2 ring-offset-background' : ''
   const cardClasses = isDisabled
-    ? `flex flex-col shrink-0 overflow-hidden border-2 border-dashed ${sizeClass.width} ${sizeClass.minHeight} opacity-50 ${borderColor} panningDisabled wheelDisabled`
+    ? `flex flex-col shrink-0 overflow-hidden border-2 border-dashed ${sizeClass.width} ${sizeClass.minHeight} opacity-50 ${borderColor} ${selectionRing} panningDisabled wheelDisabled`
     : [
         'flex flex-col shrink-0 border-2',
         sizeClass.width,
         sizeClass.minHeight,
         borderColor,
+        selectionRing,
         'panningDisabled wheelDisabled',
         isReducedLayout ? `${sizeClass.reducedHeight} overflow-hidden` : '',
         blockLayoutMode === 'auto' ? 'max-h-[85vh] overflow-hidden' : '',
@@ -180,7 +191,15 @@ export function BlockCard({ block, displayNumber }: BlockCardProps) {
     <Card className={cardClasses}>
       <CardHeader className="flex flex-row items-center justify-between py-2.5 px-4 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="text-xs text-muted-foreground font-mono shrink-0">{displayNumber}</span>
+          <button
+            type="button"
+            data-testid="block-card-select"
+            onClick={() => setSelectedBlockId(block.id)}
+            className="text-xs text-muted-foreground font-mono shrink-0 cursor-pointer hover:text-foreground transition-colors"
+            aria-label="Select block"
+          >
+            {displayNumber}
+          </button>
           <EditableTitle
             value={displayLabel}
             onChange={(v) => setBlockLabel(block.id, v === def.label ? '' : v)}
@@ -194,7 +213,7 @@ export function BlockCard({ block, displayNumber }: BlockCardProps) {
           }
           {blockIterState && (
             <span className="inline-flex items-center gap-1 rounded bg-purple-500/20 border border-purple-500/30 px-1.5 py-0 text-[10px] text-purple-400 font-medium">
-              <svg className="w-2.5 h-2.5 animate-spin" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2">
+              <svg className="size-2.5 animate-spin" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2">
                 <circle cx="8" cy="8" r="6" strokeOpacity="0.3" />
                 <path d="M8 2a6 6 0 0 1 6 6" strokeLinecap="round" />
               </svg>
@@ -206,19 +225,19 @@ export function BlockCard({ block, displayNumber }: BlockCardProps) {
           <Button
             variant="ghost"
             size="icon"
-            className="h-6 w-6"
+            className="size-6"
             onClick={() => toggleBlockDisabled(block.id)}
             disabled={isRunning}
             title={isDisabled ? 'Enable block' : 'Disable block'}
           >
             {isDisabled ? (
-              <svg className="w-3 h-3" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+              <svg className="size-3" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
                 <path d="M2 8s3-5 6-5 6 5 6 5-3 5-6 5-6-5-6-5z" />
                 <circle cx="8" cy="8" r="2" />
                 <line x1="2" y1="14" x2="14" y2="2" />
               </svg>
             ) : (
-              <svg className="w-3 h-3" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+              <svg className="size-3" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
                 <path d="M2 8s3-5 6-5 6 5 6 5-3 5-6 5-6-5-6-5z" />
                 <circle cx="8" cy="8" r="2" />
               </svg>
@@ -227,11 +246,11 @@ export function BlockCard({ block, displayNumber }: BlockCardProps) {
           <Button
             variant="ghost"
             size="icon"
-            className="h-6 w-6"
+            className="size-6"
             onClick={() => removeBlock(block.id)}
             disabled={isRunning}
           >
-            <svg className="w-3 h-3" viewBox="0 0 12 12" fill="currentColor">
+            <svg className="size-3" viewBox="0 0 12 12" fill="currentColor">
               <path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" strokeWidth="1.5" fill="none" />
             </svg>
           </Button>
@@ -241,7 +260,7 @@ export function BlockCard({ block, displayNumber }: BlockCardProps) {
       {/* Disabled blocks show nothing below the header */}
       {isDisabled ? (
         <div className="px-4 pb-3">
-          <p className="text-xs text-muted-foreground/60 italic">Block disabled — will be skipped during execution</p>
+          <p className="text-xs text-muted-foreground/60 italic">Block disabled, will be skipped during execution</p>
         </div>
       ) : (
         <>
@@ -308,8 +327,8 @@ export function BlockCard({ block, displayNumber }: BlockCardProps) {
                   return (
                     <div className="space-y-1">
                       <p className="text-xs text-red-400 font-medium">Missing models on endpoint:</p>
-                      {models.map((name, i) => (
-                        <p key={i} className="text-[11px] text-red-400/80 pl-2">• {name}</p>
+                      {models.map((name) => (
+                        <p key={name} className="text-[11px] text-red-400/80 pl-2">• {name}</p>
                       ))}
                     </div>
                   )
@@ -332,6 +351,9 @@ export function BlockCard({ block, displayNumber }: BlockCardProps) {
               setExecutionStatus={handleSetExecutionStatus}
               setOutputHint={handleSetOutputHint}
               setHeaderActions={setHeaderActions}
+              hasUpstreamProducer={(portKind) =>
+                getUpstreamProducers(block.id, portKind).length > 0
+              }
             />
           </CardContent>
         </>
@@ -449,6 +471,7 @@ function EditableTitle({
     return (
       <input
         ref={inputRef}
+        aria-label="Block name"
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}

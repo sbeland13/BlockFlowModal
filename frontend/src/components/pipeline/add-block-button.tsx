@@ -3,18 +3,27 @@
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import type { BlockSuggestionContext } from '@/lib/pipeline/block-suggestions'
 import type { NodeTypeDef } from '@/lib/pipeline/registry'
+import { BlockPickerMenuContent } from './block-picker-menu'
 
 interface AddBlockButtonProps {
   validTypes: NodeTypeDef[]
   onAdd: (type: string) => void
+  /** Type of the immediately upstream block, if any. Used to surface contextual Suggested hints. */
+  upstreamType?: string
+  /** Explicit picker context for non-upstream cases, such as an empty starter pipeline. */
+  suggestionContext?: BlockSuggestionContext
 }
 
-export function AddBlockButton({ validTypes, onAdd }: AddBlockButtonProps) {
+export function AddBlockButton({
+  validTypes,
+  onAdd,
+  upstreamType,
+  suggestionContext,
+}: AddBlockButtonProps) {
   if (validTypes.length === 0) return null
 
   return (
@@ -24,23 +33,20 @@ export function AddBlockButton({ validTypes, onAdd }: AddBlockButtonProps) {
           <Button
             variant="outline"
             size="icon"
-            className="rounded-full w-10 h-10 border-dashed"
+            className="rounded-full size-10 border-dashed"
+            aria-label="Add block"
           >
-            <svg className="w-4 h-4" viewBox="0 0 16 16" fill="currentColor">
+            <svg className="size-4" viewBox="0 0 16 16" fill="currentColor">
               <path d="M8 3v10M3 8h10" stroke="currentColor" strokeWidth="1.5" fill="none" />
             </svg>
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start">
-          {validTypes.map((def) => (
-            <DropdownMenuItem key={def.type} onClick={() => onAdd(def.type)}>
-              <div className="flex flex-col">
-                <span className="font-medium">{def.label}</span>
-                <span className="text-xs text-muted-foreground">{def.description}</span>
-              </div>
-            </DropdownMenuItem>
-          ))}
-        </DropdownMenuContent>
+        <BlockPickerMenuContent
+          validTypes={validTypes}
+          upstreamType={upstreamType}
+          suggestionContext={suggestionContext}
+          onSelect={onAdd}
+        />
       </DropdownMenu>
     </div>
   )

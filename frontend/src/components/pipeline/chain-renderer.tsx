@@ -40,6 +40,7 @@ export function ChainRenderer({
     return (
       <AddBlockButton
         validTypes={validTypes}
+        upstreamType={ancestors[ancestors.length - 1]?.type}
         onAdd={(type) => {
           if (isTrunk) addBlock(type, insertAt)
         }}
@@ -61,6 +62,7 @@ export function ChainRenderer({
               {isTrunk && insertTypes.length > 0 ? (
                 <InsertBlockConnector
                   validTypes={insertTypes}
+                  upstreamType={index > 0 ? chain[index - 1]?.type : ancestors[ancestors.length - 1]?.type}
                   onInsert={(type) => addBlock(type, globalIndex)}
                 />
               ) : (
@@ -99,6 +101,7 @@ export function ChainRenderer({
             {isTrunk && insertTypes.length > 0 ? (
               <InsertBlockConnector
                 validTypes={insertTypes}
+                upstreamType={index > 0 ? beforeFork[index - 1]?.type : ancestors[ancestors.length - 1]?.type}
                 onInsert={(type) => addBlock(type, globalIndex)}
               />
             ) : (
@@ -204,12 +207,13 @@ function ForkLanes({
               ancestors={ancestors}
             />
             <button
-              className="flex items-center justify-center w-6 h-6 rounded text-muted-foreground/30 hover:text-red-400 transition-colors shrink-0 ml-2"
+              type="button"
+              className="flex items-center justify-center size-6 rounded text-muted-foreground/30 hover:text-red-400 transition-colors shrink-0 ml-2"
               onClick={() => removeBranch(forkBlock.id, 0)}
               disabled={isRunning}
               title="Remove branch"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="size-3.5" />
             </button>
           </div>
         </>
@@ -251,12 +255,13 @@ function ForkLanes({
               ancestors={ancestors}
             />
             <button
-              className="flex items-center justify-center w-6 h-6 rounded text-muted-foreground/30 hover:text-red-400 transition-colors shrink-0 ml-2"
+              type="button"
+              className="flex items-center justify-center size-6 rounded text-muted-foreground/30 hover:text-red-400 transition-colors shrink-0 ml-2"
               onClick={() => removeBranch(forkBlock.id, 1)}
               disabled={isRunning}
               title="Remove branch"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="size-3.5" />
             </button>
           </div>
         </>
@@ -270,6 +275,7 @@ function ForkLanes({
             <ForkRailSegment hasAbove dashed />
             <AddBlockButton
               validTypes={validTypesForSecondBranch}
+              upstreamType={forkBlock.type}
               onAdd={(type) => {
                 const newBranchIndex = branches.length
                 addBranch(forkBlock.id)
@@ -353,6 +359,7 @@ function BranchChain({
     return (
       <AddBlockButton
         validTypes={validTypes}
+        upstreamType={ancestors[ancestors.length - 1]?.type}
         onAdd={(type) => addBlockToBranch(forkBlockId, branchIndex, type)}
       />
     )
@@ -446,7 +453,11 @@ function TrailingButtons({
         <BlockConnector />
         <div className="flex items-center gap-2 shrink-0">
           {validTypes.length > 0 && (
-            <AddBlockButton validTypes={validTypes} onAdd={(type) => addBlock(type)} />
+            <AddBlockButton
+              validTypes={validTypes}
+              upstreamType={chain[chain.length - 1]?.type}
+              onAdd={(type) => addBlock(type)}
+            />
           )}
           {lastForkable && (
             <ForkButton onFork={() => addBranch(lastForkable.id)} disabled={isRunning} />
@@ -482,6 +493,7 @@ function TrailingBranchButtons({
           {validTypes.length > 0 && (
             <AddBlockButton
               validTypes={validTypes}
+              upstreamType={chain[chain.length - 1]?.type}
               onAdd={(type) => addBlockToBranch(forkBlockId, branchIndex, type)}
             />
           )}

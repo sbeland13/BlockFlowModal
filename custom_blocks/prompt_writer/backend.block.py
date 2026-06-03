@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
-from backend import config, state, services
+from backend import config, services, state
+
+log = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -49,6 +52,81 @@ def get_models(refresh: int = Query(0)) -> JSONResponse:
     return JSONResponse(resp)
 
 
+_N_PROMPTS_DIRECTIVE = (
+    "\n\n"
+    "MULTI-PROMPT MODE — output {n} distinct prompts as a JSON object. "
+    "Each prompt must be a different variation (setting, pose, time of day, framing, etc.) "
+    "while keeping the same subject/character described in the user's request. "
+    "Do not number or label the prompts inside their text. "
+    "Return ONLY a JSON object of the form {{\"prompts\": [\"prompt 1\", \"prompt 2\", ...]}} "
+    "with exactly {n} entries."
+)
+
+
+def _parse_prompts_list(text: str) -> list[str]:
+    """Best-effort parse of an LLM response into a list of prompt strings."""
+    import re
+    text = (text or "").strip()
+    if not text:
+        return []
+    # 1. Raw JSON object/array
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict) and isinstance(data.get("prompts"), list):
+            return [str(p).strip() for p in data["prompts"] if str(p).strip()]
+        if isinstance(data, list):
+            return [str(p).strip() for p in data if str(p).strip()]
+    except (json.JSONDecodeError, ValueError):
+        pass
+    # 2. JSON inside a ```json fenced block
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+    if fence:
+        try:
+            data = json.loads(fence.group(1).strip())
+            if isinstance(data, dict) and isinstance(data.get("prompts"), list):
+                return [str(p).strip() for p in data["prompts"] if str(p).strip()]
+            if isinstance(data, list):
+                return [str(p).strip() for p in data if str(p).strip()]
+        except (json.JSONDecodeError, ValueError):
+            pass
+    # 3. Bare JSON array anywhere in the text
+    arr = re.search(r"\[\s*\"[\s\S]*?\"\s*(?:,\s*\"[\s\S]*?\"\s*)*\]", text)
+    if arr:
+        try:
+            data = json.loads(arr.group(0))
+            if isinstance(data, list):
+                return [str(p).strip() for p in data if str(p).strip()]
+        except (json.JSONDecodeError, ValueError):
+            pass
+    # 4. Numbered list (1. ..., 2. ...)
+    nums = re.findall(r"(?:^|\n)\s*\d+[.)]\s*([\s\S]+?)(?=\n\s*\d+[.)]|\Z)", text)
+    if len(nums) >= 2:
+        return [p.strip() for p in nums if p.strip()]
+    # 5. Double-newline split
+    parts = [p.strip() for p in text.split("\n\n") if p.strip()]
+    if len(parts) >= 2:
+        return parts
+    return [text]
+
+
+def _build_prompts_response_format() -> dict[str, Any]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "prompts",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "prompts": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["prompts"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
 @router.post("/generate")
 async def generate(request: Request) -> JSONResponse:
     payload = await request.json()
@@ -57,27 +135,61 @@ async def generate(request: Request) -> JSONResponse:
     user_prompt = str(payload.get("user_prompt") or "")
     temperature = float(payload.get("temperature", 0.9))
     max_tokens = int(payload.get("max_tokens", 600))
+    reasoning_effort = str(payload.get("reasoning_effort") or "medium").lower()
+    num_prompts = max(1, min(int(payload.get("num_prompts") or 1),
+                              max(1, config.PROMPT_WRITER_FANOUT_MAX_VARIANTS)))
 
     if not model:
         return JSONResponse({"ok": False, "error": "model is required"}, status_code=400)
     if not user_prompt:
         return JSONResponse({"ok": False, "error": "user_prompt is required"}, status_code=400)
 
+    # When asking for N>1, append a JSON-list directive to the system prompt.
+    effective_system_prompt = system_prompt
+    if num_prompts > 1:
+        effective_system_prompt = (system_prompt or "") + _N_PROMPTS_DIRECTIVE.format(n=num_prompts)
+
     messages: list[dict[str, Any]] = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
+    if effective_system_prompt:
+        messages.append({"role": "system", "content": [
+            {"type": "text", "text": effective_system_prompt, "cache_control": {"type": "ephemeral"}},
+        ]})
     messages.append({"role": "user", "content": user_prompt})
 
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max(max_tokens, num_prompts * 1500) if num_prompts > 1 else max_tokens,
+    }
+    if reasoning_effort in ("low", "medium", "high"):
+        body["reasoning"] = {"effort": reasoning_effort}
+    if num_prompts > 1:
+        body["response_format"] = _build_prompts_response_format()
+
     try:
-        resp = services._openrouter_request_json("POST", "/chat/completions", {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }, timeout=120)
+        resp = services._openrouter_request_json("POST", "/chat/completions", body, timeout=180)
         text = services._extract_openrouter_completion_text(resp)
-        return JSONResponse({"ok": True, "output_text": text})
+        if num_prompts == 1:
+            return JSONResponse({"ok": True, "output_text": text})
+
+        prompts = _parse_prompts_list(text)
+        if not prompts:
+            log.error("[generate] N=%d produced no parseable prompts. Raw (%d chars):\n%s",
+                      num_prompts, len(text or ""), (text or "")[:2000])
+            return JSONResponse({"ok": False, "error": "LLM returned no parseable prompts"})
+
+        # Truncate if model returned more than asked
+        if len(prompts) > num_prompts:
+            prompts = prompts[:num_prompts]
+        return JSONResponse({
+            "ok": True,
+            "prompts": prompts,
+            "count": len(prompts),
+            "requested": num_prompts,
+        })
     except Exception as e:
+        log.exception("[generate] OpenRouter call failed")
         return JSONResponse({"ok": False, "error": str(e)})
 
 
@@ -95,8 +207,9 @@ CRITICAL RULES:
 - Include specific visual details: clothing items, colors, locations, time of day.
 - These will be expanded into full detailed prompts by another system, so keep them as creative seeds.
 
-Respond with ONLY a JSON array of strings, no markdown, no explanation:
-["idea 1", "idea 2", "idea 3", ...]"""
+Use the user's exact words and terminology. If the user uses explicit or NSFW language, repeat those same words in each idea — never euphemize, sanitize, or rephrase them.
+
+If the user's description requests a specific setting, mood, style, or aesthetic, that is the highest priority — adapt all choices to serve their vision."""
 
 
 @router.post("/generate-ideas")
@@ -106,6 +219,7 @@ async def generate_ideas(request: Request) -> JSONResponse:
     description = str(payload.get("description") or "")
     count = int(payload.get("count", 8))
     temperature = float(payload.get("temperature", 0.9))
+    reasoning_effort = str(payload.get("reasoning_effort") or "medium").lower()
 
     if not model:
         return JSONResponse({"ok": False, "error": "model is required"}, status_code=400)
@@ -115,41 +229,72 @@ async def generate_ideas(request: Request) -> JSONResponse:
     count = max(1, min(count, 64))
 
     messages = [
-        {"role": "system", "content": _IDEA_SYSTEM_PROMPT},
+        {"role": "system", "content": [
+            {"type": "text", "text": _IDEA_SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}},
+        ]},
         {"role": "user", "content": f"Generate {count} prompt ideas for: {description}"},
     ]
 
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": count * 1500,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "prompt_ideas",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "ideas": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                    },
+                    "required": ["ideas"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+    }
+    if reasoning_effort in ("low", "medium", "high"):
+        body["reasoning"] = {"effort": reasoning_effort}
+
     try:
-        resp = services._openrouter_request_json("POST", "/chat/completions", {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": count * 200,
-        }, timeout=120)
+        resp = services._openrouter_request_json("POST", "/chat/completions", body, timeout=120)
         text = services._extract_openrouter_completion_text(resp)
 
-        # Parse JSON array from response
         import json as _json
+
+        if not text or not text.strip():
+            log.error("[generate-ideas] Empty response from LLM. Raw response: %s", json.dumps(resp, default=str)[:1000])
+            return JSONResponse({"ok": False, "error": "Empty response from LLM"})
+
         try:
-            ideas = _json.loads(text)
-        except _json.JSONDecodeError:
-            # Try extracting from markdown code block
+            parsed = _json.loads(text)
+            ideas = parsed.get("ideas", []) if isinstance(parsed, dict) else parsed
+        except _json.JSONDecodeError as parse_err:
+            log.error("[generate-ideas] JSON parse failed: %s\nFull LLM response (%d chars):\n%s", parse_err, len(text), text)
+            # Fallback: try extracting array from text
             import re
-            match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+            match = re.search(r"\[[\s\S]*\]", text)
             if match:
-                ideas = _json.loads(match.group(1).strip())
+                ideas = _json.loads(match.group(0))
             else:
-                # Try finding array in text
-                match = re.search(r"\[[\s\S]*\]", text)
-                if match:
-                    ideas = _json.loads(match.group(0))
-                else:
-                    return JSONResponse({"ok": False, "error": "Failed to parse ideas from LLM response"})
+                return JSONResponse({"ok": False, "error": "Failed to parse ideas from LLM — check console logs for full response"})
 
         if not isinstance(ideas, list):
+            log.error("[generate-ideas] Expected list, got %s: %s", type(ideas).__name__, str(ideas)[:500])
             return JSONResponse({"ok": False, "error": "Expected array of ideas"})
 
         ideas = [str(i).strip() for i in ideas if str(i).strip()]
+        if not ideas:
+            log.error("[generate-ideas] Empty ideas array. Raw text (%d chars):\n%s", len(text), text)
+            return JSONResponse({"ok": False, "error": "LLM returned empty ideas"})
+
         return JSONResponse({"ok": True, "ideas": ideas, "count": len(ideas)})
     except Exception as e:
+        log.exception("[generate-ideas] Unexpected error")
         return JSONResponse({"ok": False, "error": str(e)})

@@ -15,6 +15,7 @@ import {
   type BlockStatus,
   type BlockState,
   type IterationState,
+  type SourceMode,
 } from './types'
 import {
   type PortKind,
@@ -249,8 +250,12 @@ function getRequiredInputNames(type: string): Set<string> {
 
 interface PipelineContextValue {
   pipeline: Pipeline
-  addBlock: (type: string, atIndex?: number) => void
+  /** Returns the id of the newly created block (the primary one, not auto-inserted prereqs). */
+  addBlock: (type: string, atIndex?: number) => string
   removeBlock: (blockId: string) => void
+  /** Per-tab block selection — drives keyboard navigation + the canvas ring. */
+  selectedBlockId: string | null
+  setSelectedBlockId: (id: string | null) => void
   setBlockLabel: (blockId: string, label: string) => void
   blockStates: Map<string, BlockState>
   setBlockOutput: (blockId: string, portName: string, value: unknown) => void
@@ -272,6 +277,10 @@ interface PipelineContextValue {
   runningBlockId: string | null
   /** Set which upstream block feeds a specific input port */
   setBlockSource: (blockId: string, portName: string, sourceBlockId: string) => void
+  /** Set whether an input reads the closest, all, or custom-selected upstream producers. */
+  setBlockSourceMode: (blockId: string, portName: string, mode: SourceMode) => void
+  /** Set custom upstream producer IDs for an input port. */
+  setBlockSourceSelection: (blockId: string, portName: string, sourceBlockIds: string[]) => void
   /** Clear explicit source override for an input port (falls back to nearest producer). */
   clearBlockSource: (blockId: string, portName: string) => void
   /** Reset runtime state for a block and all downstream blocks in its chain/branches. */
@@ -289,7 +298,8 @@ interface PipelineContextValue {
   /** Add an empty branch forking from a block. */
   addBranch: (forkBlockId: string) => void
   /** Add a block to a specific branch of a fork block. */
-  addBlockToBranch: (forkBlockId: string, branchIndex: number, type: string, atIndex?: number) => void
+  /** Returns the id of the newly added block. */
+  addBlockToBranch: (forkBlockId: string, branchIndex: number, type: string, atIndex?: number) => string
   /** Remove an entire branch from a fork block. */
   removeBranch: (forkBlockId: string, branchIndex: number) => void
   /** Get valid block types for a position within a branch. */
@@ -306,6 +316,10 @@ export function usePipeline() {
   const ctx = useContext(PipelineCtx)
   if (!ctx) throw new Error('usePipeline must be used within PipelineProvider')
   return ctx
+}
+
+export function useOptionalPipeline() {
+  return useContext(PipelineCtx)
 }
 
 // ---- Provider ----
@@ -338,6 +352,12 @@ export function PipelineProvider({ tabId, flowJson, children }: PipelineProvider
   const [isRunning, setIsRunning] = useState<boolean>(initialRuntime.current.isRunning)
   const [runningBlockId, setRunningBlockId] = useState<string | null>(initialRuntime.current.runningBlockId)
   const [iterationState, setIterationState] = useState<IterationState | null>(null)
+  // Per-tab block selection (sgs-ui-77x). Local state only — not persisted; clears
+  // automatically when a block is removed from the tree.
+  const [selectedBlockId, setSelectedBlockIdState] = useState<string | null>(null)
+  const setSelectedBlockId = useCallback((id: string | null) => {
+    setSelectedBlockIdState(id)
+  }, [])
   const iterationStateRef = useRef<IterationState | null>(null)
   const pipelineRef = useRef(pipeline)
   const blockStatesRef = useRef(blockStates)
@@ -461,6 +481,26 @@ export function PipelineProvider({ tabId, flowJson, children }: PipelineProvider
     const canonicalKind = canonicalizePortKind(portKind as PortKind)
     const entries = acc.get(canonicalKind)
     const producers = producerMap.get(canonicalKind) ?? []
+    const sourceMode = block.sourceModes?.[portName] ?? 'closest'
+
+    if (sourceMode === 'all') {
+      if (!entries || entries.length === 0) return undefined
+      return entries.map((entry) => entry.value)
+    }
+
+    if (sourceMode === 'custom') {
+      const selectedIds = block.sourceSelections?.[portName] ?? []
+      if (selectedIds.length === 0) return undefined
+      if (!entries || entries.length === 0) return undefined
+
+      const values: unknown[] = []
+      for (const sourceId of selectedIds) {
+        const entry = entries.find((candidate) => candidate.blockId === sourceId)
+        if (!entry) return undefined
+        values.push(entry.value)
+      }
+      return values
+    }
 
     // Source resolution priority:
     // 1) Explicit source override chosen by user.
@@ -548,8 +588,9 @@ export function PipelineProvider({ tabId, flowJson, children }: PipelineProvider
     [buildProducerMapFromAncestors, pipeline.blocks],
   )
 
-  const addBlock = useCallback((type: string, atIndex?: number) => {
+  const addBlock = useCallback((type: string, atIndex?: number): string => {
     const def = getBlockDef(type)
+    const newBlockId = `block-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
     updatePipeline((prev) => {
       const blocks = [...prev.blocks]
       const insertAt = atIndex ?? blocks.length
@@ -563,12 +604,12 @@ export function PipelineProvider({ tabId, flowJson, children }: PipelineProvider
         }
       }
 
-      const id = `block-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
       // When prereqs were just inserted, append after them; otherwise insert at requested position
       const finalIndex = (prereqs && prereqs.length > 0 && prev.blocks.length === 0) ? blocks.length : insertAt
-      blocks.splice(finalIndex, 0, { id, type })
+      blocks.splice(finalIndex, 0, { id: newBlockId, type })
       return { ...prev, blocks }
     })
+    return newBlockId
   }, [updatePipeline])
 
   const removeBlock = useCallback((blockId: string) => {
@@ -601,6 +642,8 @@ export function PipelineProvider({ tabId, flowJson, children }: PipelineProvider
         return next
       })
     }
+    // Clear selection if the selected block was just removed (sgs-ui-77x).
+    setSelectedBlockIdState((prev) => (prev && idsToClean.has(prev) ? null : prev))
   }, [persistRuntimeSnapshot, updatePipeline])
 
   const toggleBlockDisabled = useCallback((blockId: string) => {
@@ -689,6 +732,51 @@ export function PipelineProvider({ tabId, flowJson, children }: PipelineProvider
         const block = findBlockById(next.blocks, blockId)
         if (!block) return prev
         block.sources = { ...block.sources, [portName]: sourceBlockId }
+        return next
+      })
+    },
+    [updatePipeline],
+  )
+
+  const setBlockSourceMode = useCallback(
+    (blockId: string, portName: string, mode: SourceMode) => {
+      updatePipeline((prev) => {
+        const next = structuredClone(prev)
+        const block = findBlockById(next.blocks, blockId)
+        if (!block) return prev
+        if (mode === 'closest') {
+          if (!block.sourceModes?.[portName]) return prev
+          const sourceModes = { ...block.sourceModes }
+          delete sourceModes[portName]
+          if (Object.keys(sourceModes).length === 0) delete block.sourceModes
+          else block.sourceModes = sourceModes
+          return next
+        }
+        block.sourceModes = { ...block.sourceModes, [portName]: mode }
+        return next
+      })
+    },
+    [updatePipeline],
+  )
+
+  const setBlockSourceSelection = useCallback(
+    (blockId: string, portName: string, sourceBlockIds: string[]) => {
+      updatePipeline((prev) => {
+        const next = structuredClone(prev)
+        const block = findBlockById(next.blocks, blockId)
+        if (!block) return prev
+
+        const uniqueIds = Array.from(new Set(sourceBlockIds))
+        if (uniqueIds.length === 0) {
+          if (!block.sourceSelections?.[portName]) return prev
+          const sourceSelections = { ...block.sourceSelections }
+          delete sourceSelections[portName]
+          if (Object.keys(sourceSelections).length === 0) delete block.sourceSelections
+          else block.sourceSelections = sourceSelections
+          return next
+        }
+
+        block.sourceSelections = { ...block.sourceSelections, [portName]: uniqueIds }
         return next
       })
     },
@@ -1218,7 +1306,7 @@ export function PipelineProvider({ tabId, flowJson, children }: PipelineProvider
   }, [updatePipeline])
 
   const addBlockToBranch = useCallback(
-    (forkBlockId: string, branchIndex: number, type: string, atIndex?: number) => {
+    (forkBlockId: string, branchIndex: number, type: string, atIndex?: number): string => {
       const id = `block-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
       updatePipeline((prev) => {
         const next = structuredClone(prev)
@@ -1229,6 +1317,7 @@ export function PipelineProvider({ tabId, flowJson, children }: PipelineProvider
         branch.splice(insertAt, 0, { id, type })
         return next
       })
+      return id
     },
     [updatePipeline],
   )
@@ -1266,6 +1355,8 @@ export function PipelineProvider({ tabId, flowJson, children }: PipelineProvider
           return next
         })
       }
+      // Clear selection if it pointed into the removed branch (sgs-ui-77x).
+      setSelectedBlockIdState((prev) => (prev && idsToClean.has(prev) ? null : prev))
     },
     [persistRuntimeSnapshot, updatePipeline],
   )
@@ -1379,6 +1470,8 @@ export function PipelineProvider({ tabId, flowJson, children }: PipelineProvider
         isRunning,
         runningBlockId,
         setBlockSource,
+        setBlockSourceMode,
+        setBlockSourceSelection,
         clearBlockSource,
         resetRuntimeFromBlock,
         getUpstreamProducers,
@@ -1393,6 +1486,8 @@ export function PipelineProvider({ tabId, flowJson, children }: PipelineProvider
         getAddableTypesForBranch,
         iterationState,
         isLooping: loopingTabs[tabId] ?? false,
+        selectedBlockId,
+        setSelectedBlockId,
       }}
     >
       {children}

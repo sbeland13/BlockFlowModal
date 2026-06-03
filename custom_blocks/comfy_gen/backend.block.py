@@ -7,6 +7,7 @@ import random
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 import uuid
@@ -16,7 +17,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from backend import config, media_meta, state, services
+from backend import comfy_gen_cli, config, media_meta, services, state
 
 router = APIRouter()
 
@@ -25,11 +26,24 @@ router = APIRouter()
 # comfy-gen cache (samplers, schedulers, loras)
 # ---------------------------------------------------------------------------
 
-_cache: dict[str, Any] = {"samplers": [], "schedulers": [], "loras": [], "fetched_at": 0}
+_CACHE_SCHEMA_VERSION = 2
+
+_cache: dict[str, Any] = {
+    "samplers": [], "schedulers": [],
+    "loras": [],           # filenames only — legacy projection for existing consumers
+    "lora_details": [],    # full {filename, path, size_mb} objects (v2)
+    "fetched_at": 0,
+}
 
 
 def _read_cache_from_disk() -> None:
-    """Load cached data from disk into memory (no CLI calls)."""
+    """Load cached data from disk into memory (no CLI calls).
+
+    Pre-v2 caches stored LoRAs as a flat list of filename strings, losing
+    `path` and `size_mb`. Those caches are rejected for the loras section
+    so the next `comfy-gen info` refresh repopulates with rich objects.
+    Samplers/schedulers are version-agnostic and load regardless.
+    """
     cache_path = config.COMFY_GEN_INFO_CACHE_PATH
     if not cache_path.exists():
         return
@@ -39,8 +53,11 @@ def _read_cache_from_disk() -> None:
             _cache["samplers"] = data["samplers"]
         if data.get("schedulers"):
             _cache["schedulers"] = data["schedulers"]
-        if data.get("loras"):
-            _cache["loras"] = data["loras"]
+        if data.get("version") == _CACHE_SCHEMA_VERSION:
+            details = [item for item in (data.get("loras") or [])
+                       if isinstance(item, dict) and "filename" in item]
+            _cache["lora_details"] = details
+            _cache["loras"] = [d["filename"] for d in details]
         if data.get("fetched_at"):
             _cache["fetched_at"] = data["fetched_at"]
     except Exception:
@@ -50,9 +67,10 @@ def _read_cache_from_disk() -> None:
 def _save_cache_to_disk() -> None:
     config.COMFY_GEN_INFO_CACHE_PATH.write_text(
         json.dumps({
+            "version": _CACHE_SCHEMA_VERSION,
             "samplers": _cache["samplers"],
             "schedulers": _cache["schedulers"],
-            "loras": _cache["loras"],
+            "loras": _cache["lora_details"],
             "fetched_at": _cache["fetched_at"],
         }, indent=2) + "\n",
         encoding="utf-8",
@@ -65,7 +83,13 @@ _read_cache_from_disk()
 
 @router.get("/cache")
 def get_cache() -> JSONResponse:
-    """Return cached samplers, schedulers, and loras."""
+    """Return cached samplers, schedulers, and loras.
+
+    Re-reads the disk cache on every call so out-of-band writes (e.g. the
+    LoRA management page's delete/download in sgs-ui-eqc) propagate to the
+    block's dropdown without requiring a full refresh.
+    """
+    _read_cache_from_disk()
     return JSONResponse({
         "ok": True,
         "samplers": _cache["samplers"],
@@ -75,8 +99,6 @@ def get_cache() -> JSONResponse:
     })
 
 
-import threading
-
 _refresh_state: dict[str, Any] = {"running": False, "status": "", "error": "", "done": False}
 _refresh_lock = threading.Lock()
 
@@ -84,37 +106,43 @@ _refresh_lock = threading.Lock()
 def _run_refresh(cmd: list[str]) -> None:
     """Run comfy-gen info in a thread, streaming stderr lines to _refresh_state."""
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        # Stream stderr for live status
-        assert proc.stderr is not None
-        for line in proc.stderr:
-            line = line.strip()
-            if line:
-                _refresh_state["status"] = line
-        proc.wait(timeout=90)
+        with comfy_gen_cli.settings_subprocess_env(require_runpod=False) as env:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            # Stream stderr for live status
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                line = line.strip()
+                if line:
+                    _refresh_state["status"] = line
+            proc.wait(timeout=90)
 
-        if proc.returncode != 0:
+            if proc.returncode != 0:
+                stdout = proc.stdout.read() if proc.stdout else ""
+                _refresh_state["error"] = stdout.strip() or "comfy-gen info failed"
+                _refresh_state["done"] = True
+                _refresh_state["running"] = False
+                return
+
             stdout = proc.stdout.read() if proc.stdout else ""
-            _refresh_state["error"] = stdout.strip() or "comfy-gen info failed"
-            _refresh_state["done"] = True
-            _refresh_state["running"] = False
-            return
+            data = json.loads(stdout)
+            if not data.get("ok"):
+                _refresh_state["error"] = data.get("error", "comfy-gen info returned not ok")
+                _refresh_state["done"] = True
+                _refresh_state["running"] = False
+                return
 
-        stdout = proc.stdout.read() if proc.stdout else ""
-        data = json.loads(stdout)
-        if not data.get("ok"):
-            _refresh_state["error"] = data.get("error", "comfy-gen info returned not ok")
-            _refresh_state["done"] = True
-            _refresh_state["running"] = False
-            return
-
-        _cache["samplers"] = data.get("samplers", [])
-        _cache["schedulers"] = data.get("schedulers", [])
-        loras = data.get("loras", [])
-        _cache["loras"] = [l["filename"] for l in loras if isinstance(l, dict) and "filename" in l]
-        _cache["fetched_at"] = time.time()
-        _save_cache_to_disk()
-        _refresh_state["status"] = f"Done — {len(_cache['samplers'])} samplers, {len(_cache['schedulers'])} schedulers, {len(_cache['loras'])} loras"
+            _cache["samplers"] = data.get("samplers", [])
+            _cache["schedulers"] = data.get("schedulers", [])
+            loras = data.get("loras", [])
+            details = [item for item in loras
+                       if isinstance(item, dict) and "filename" in item]
+            _cache["lora_details"] = details
+            _cache["loras"] = [item["filename"] for item in details]
+            _cache["fetched_at"] = time.time()
+            _save_cache_to_disk()
+            _refresh_state["status"] = f"Done — {len(_cache['samplers'])} samplers, {len(_cache['schedulers'])} schedulers, {len(_cache['loras'])} loras"
 
     except subprocess.TimeoutExpired:
         _refresh_state["error"] = "comfy-gen info timed out (90s)"
@@ -130,17 +158,17 @@ def _run_refresh(cmd: list[str]) -> None:
 @router.post("/refresh-cache")
 def refresh_cache(payload: dict[str, Any] = {}) -> JSONResponse:
     """Start comfy-gen info in background, returns immediately."""
-    import shutil
-
     with _refresh_lock:
         if _refresh_state["running"]:
             return JSONResponse({"ok": True, "already_running": True})
 
-        if not shutil.which("comfy-gen"):
-            return JSONResponse({"ok": False, "error": "comfy-gen CLI not found on PATH"})
+        try:
+            comfy_gen = comfy_gen_cli.resolve_comfy_gen()
+        except comfy_gen_cli.ComfyGenNotFound as exc:
+            return JSONResponse({"ok": False, "error": str(exc)})
 
         eid = str(payload.get("endpoint_id", "")).strip() or config.RUNPOD_ENDPOINT_ID or ""
-        cmd = ["comfy-gen", "info"]
+        cmd = comfy_gen.command("info")
         if eid:
             cmd.extend(["--endpoint-id", eid])
 
@@ -184,32 +212,35 @@ _download_lock = threading.Lock()
 def _run_download(cmd: list[str]) -> None:
     """Run comfy-gen download in a thread, streaming stderr lines to _download_state."""
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        assert proc.stderr is not None
-        for line in proc.stderr:
-            line = line.strip()
-            if line:
-                _download_state["status"] = line
-        proc.wait(timeout=1200)  # 20 min timeout for large models
+        with comfy_gen_cli.settings_subprocess_env(require_runpod=False) as env:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                line = line.strip()
+                if line:
+                    _download_state["status"] = line
+            proc.wait(timeout=1200)  # 20 min timeout for large models
 
-        stdout = proc.stdout.read() if proc.stdout else ""
-        print(f"[comfy-gen] Download stdout: {stdout[:1000]}", flush=True)
-        print(f"[comfy-gen] Download returncode: {proc.returncode}", flush=True)
-        if proc.returncode != 0:
-            _download_state["error"] = stdout.strip() or "comfy-gen download failed"
-        else:
-            try:
-                data = json.loads(stdout)
-                if data.get("ok") is not False:
-                    files = data.get("files", data.get("downloaded", []))
-                    count = len(files) if isinstance(files, list) else _download_state.get("total", 0)
-                    if count == 0:
-                        count = _download_state.get("total", 1)
-                    _download_state["status"] = f"Downloaded {count} model(s)"
-                else:
-                    _download_state["error"] = data.get("error", "Download returned not ok")
-            except (json.JSONDecodeError, ValueError):
-                _download_state["status"] = "Download completed"
+            stdout = proc.stdout.read() if proc.stdout else ""
+            print(f"[comfy-gen] Download stdout: {stdout[:1000]}", flush=True)
+            print(f"[comfy-gen] Download returncode: {proc.returncode}", flush=True)
+            if proc.returncode != 0:
+                _download_state["error"] = stdout.strip() or "comfy-gen download failed"
+            else:
+                try:
+                    data = json.loads(stdout)
+                    if data.get("ok") is not False:
+                        files = data.get("files", data.get("downloaded", []))
+                        count = len(files) if isinstance(files, list) else _download_state.get("total", 0)
+                        if count == 0:
+                            count = _download_state.get("total", 1)
+                        _download_state["status"] = f"Downloaded {count} model(s)"
+                    else:
+                        _download_state["error"] = data.get("error", "Download returned not ok")
+                except (json.JSONDecodeError, ValueError):
+                    _download_state["status"] = "Download completed"
 
     except subprocess.TimeoutExpired:
         _download_state["error"] = "Download timed out (20 min)"
@@ -225,14 +256,14 @@ def _run_download(cmd: list[str]) -> None:
 @router.post("/download-models")
 def download_models(payload: dict[str, Any] = {}) -> JSONResponse:
     """Start comfy-gen download --batch in background."""
-    import shutil
-
     with _download_lock:
         if _download_state["running"]:
             return JSONResponse({"ok": True, "already_running": True})
 
-        if not shutil.which("comfy-gen"):
-            return JSONResponse({"ok": False, "error": "comfy-gen CLI not found on PATH"})
+        try:
+            comfy_gen = comfy_gen_cli.resolve_comfy_gen()
+        except comfy_gen_cli.ComfyGenNotFound as exc:
+            return JSONResponse({"ok": False, "error": str(exc)})
 
         models = payload.get("models", [])
         if not models:
@@ -261,7 +292,7 @@ def download_models(payload: dict[str, Any] = {}) -> JSONResponse:
         json.dump(batch, tmp)
         tmp.close()
 
-        cmd = ["comfy-gen", "download", "--batch", tmp.name]
+        cmd = comfy_gen.command("download", "--batch", tmp.name)
         if eid:
             cmd.extend(["--endpoint-id", eid])
 
@@ -294,21 +325,20 @@ def download_status() -> JSONResponse:
 @router.get("/health")
 def health_check() -> JSONResponse:
     """Check if comfy-gen CLI is installed and reachable."""
-    import shutil
-
-    path = shutil.which("comfy-gen")
-    if not path:
-        return JSONResponse({"ok": False, "error": "comfy-gen CLI not found on PATH"})
+    try:
+        comfy_gen = comfy_gen_cli.resolve_comfy_gen()
+    except comfy_gen_cli.ComfyGenNotFound as exc:
+        return JSONResponse({"ok": False, "error": str(exc)})
     try:
         result = subprocess.run(
-            ["comfy-gen", "--help"],
+            comfy_gen.command("--help"),
             capture_output=True, text=True, timeout=5,
         )
         if result.returncode != 0:
             return JSONResponse({"ok": False, "error": f"comfy-gen --help exited with code {result.returncode}"})
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)})
-    return JSONResponse({"ok": True, "path": path})
+    return JSONResponse({"ok": True, "path": str(comfy_gen.path), "mode": comfy_gen.mode})
 
 
 
@@ -385,6 +415,7 @@ def _detect_ksamplers(workflow: dict[str, Any]) -> list[dict[str, Any]]:
     Supports:
     - KSampler / KSamplerAdvanced (standard nodes with all params inline)
     - SamplerCustomAdvanced (modular: wires to KSamplerSelect, CFGGuider, RandomNoise, etc.)
+    - SamplerCustom (modular but with inline cfg + noise_seed; sampler/sigmas wired)
     """
     samplers = []
 
@@ -505,12 +536,78 @@ def _detect_ksamplers(workflow: dict[str, Any]) -> list[dict[str, Any]]:
 
         samplers.append(entry)
 
+    # SamplerCustom nodes — inline cfg/noise_seed, wired sampler/sigmas
+    for node_id, node in workflow.items():
+        if not isinstance(node, dict):
+            continue
+        if node.get("class_type") != "SamplerCustom":
+            continue
+        inputs = node.get("inputs", {})
+        meta_title = node.get("_meta", {}).get("title", "")
+        entry: dict[str, Any] = {
+            "node_id": node_id,
+            "class_type": "SamplerCustom",
+        }
+        if meta_title and meta_title != "SamplerCustom":
+            entry["label"] = meta_title
+
+        override_map: dict[str, str] = {}
+
+        # Inline cfg
+        cfg_val = _resolve_input(workflow, inputs.get("cfg"))
+        if isinstance(cfg_val, (int, float)):
+            entry["cfg"] = cfg_val
+            override_map["cfg"] = f"{node_id}.cfg"
+
+        # Inline noise_seed
+        seed_val = _resolve_input(workflow, inputs.get("noise_seed"))
+        if isinstance(seed_val, (int, float)):
+            entry["seed"] = int(seed_val)
+            override_map["seed"] = f"{node_id}.noise_seed"
+
+        # Trace sampler input → KSamplerSelect (if applicable); other sampler
+        # nodes (SamplerLCM, etc.) have no sampler_name and are skipped here
+        sampler_ref = inputs.get("sampler")
+        if isinstance(sampler_ref, list) and len(sampler_ref) >= 2:
+            sampler_node = workflow.get(str(sampler_ref[0]), {})
+            if sampler_node.get("class_type") == "KSamplerSelect":
+                sn = sampler_node.get("inputs", {}).get("sampler_name")
+                if isinstance(sn, str):
+                    entry["sampler_name"] = sn
+                    override_map["sampler_name"] = f"{sampler_ref[0]}.sampler_name"
+
+        # Trace sigmas input → scheduler node (BasicScheduler etc.)
+        sigmas_ref = inputs.get("sigmas")
+        if isinstance(sigmas_ref, list) and len(sigmas_ref) >= 2:
+            sigmas_node = workflow.get(str(sigmas_ref[0]), {})
+            sched_inputs = sigmas_node.get("inputs", {})
+            sigmas_id = str(sigmas_ref[0])
+            scheduler_val = sched_inputs.get("scheduler")
+            if isinstance(scheduler_val, str):
+                entry["scheduler"] = scheduler_val
+                override_map["scheduler"] = f"{sigmas_id}.scheduler"
+            steps_val = _resolve_input(workflow, sched_inputs.get("steps"))
+            if isinstance(steps_val, (int, float)):
+                entry["steps"] = int(steps_val)
+                override_map["steps"] = f"{sigmas_id}.steps"
+            denoise_val = _resolve_input(workflow, sched_inputs.get("denoise"))
+            if isinstance(denoise_val, (int, float)):
+                entry["denoise"] = round(float(denoise_val), 3)
+                override_map["denoise"] = f"{sigmas_id}.denoise"
+
+        if override_map:
+            entry["override_map"] = override_map
+
+        samplers.append(entry)
+
     return samplers
 
 
 _KNOWN_LATENT_NODES = {
     "EmptyLatentImage", "SDXLEmptyLatentSizePicker+",
     "EmptyLTXVLatentVideo", "EmptySD3LatentImage",
+    "EmptyFlux2LatentImage",
+    "WanAnimateToVideo",
 }
 
 _PRIMITIVE_TYPES = {"PrimitiveInt", "PrimitiveFloat", "Primitive int [Crystools]"}
@@ -799,25 +896,33 @@ def _detect_lora_nodes(workflow: dict[str, Any]) -> list[dict[str, Any]]:
     # Find roots (LoRAs whose model source is not another LoRA)
     roots = [nid for nid, n in remaining.items()
              if n.get("_model_source") not in lora_ids]
-    # Follow chains from roots
+    # Follow chains from roots, assigning a chain_id per root
     placed = set()
+    chain_id = 0
     for root in roots:
         current = root
+        chain_assigned = False
         while current and current in remaining and current not in placed:
             node = remaining[current]
             placed.add(current)
             clean = {k: v for k, v in node.items() if not k.startswith("_")}
+            clean["chain_id"] = chain_id
             ordered.append(clean)
+            chain_assigned = True
             # Find next LoRA that uses this one as model source
             current = next(
                 (nid for nid, n in remaining.items()
                  if n.get("_model_source") == current and nid not in placed),
                 None,
             )
-    # Add any remaining (disconnected) LoRAs
+        if chain_assigned:
+            chain_id += 1
+    # Add any remaining (disconnected) LoRAs — each gets its own chain_id
     for nid, node in remaining.items():
         if nid not in placed:
             clean = {k: v for k, v in node.items() if not k.startswith("_")}
+            clean["chain_id"] = chain_id
+            chain_id += 1
             ordered.append(clean)
 
     return ordered
@@ -1053,6 +1158,92 @@ _PROGRESS_RE = re.compile(
 )
 
 
+# ---- Submit stdout classification ----
+
+
+class SubmitResult:
+    """Result of parsing+classifying `comfy-gen submit` stdout.
+
+    Caller decides what to surface based on `kind`; the helper is
+    exit-code-agnostic so structured errors (e.g. missing_models) are
+    recognized whether the CLI exited 0 or 1.
+    """
+    __slots__ = ("kind", "parsed", "missing_models", "error_type", "error_message", "raw")
+
+    def __init__(self, kind: str, *, parsed: dict[str, Any] | None = None,
+                 missing_models: list[dict[str, Any]] | None = None,
+                 error_type: str | None = None, error_message: str = "", raw: str = ""):
+        # kind: 'success' | 'missing_models' | 'structured_error' | 'parse_failure' | 'empty'
+        self.kind = kind
+        self.parsed = parsed
+        self.missing_models = list(missing_models) if missing_models else []
+        self.error_type = error_type
+        self.error_message = error_message
+        self.raw = raw
+
+
+def _classify_submit_stdout(stdout: str) -> SubmitResult:
+    """Parse + classify `comfy-gen submit` stdout once, regardless of returncode.
+
+    Replaces the two parallel error-handling branches that used to live
+    inside `_run_comfy_job` (one inside `if returncode != 0`, one inside
+    the rc==0 success path). Audit item A.1.5.
+    """
+    if not stdout.strip():
+        return SubmitResult(kind="empty", raw=stdout)
+    try:
+        parsed = json.loads(stdout)
+    except (json.JSONDecodeError, ValueError):
+        return SubmitResult(kind="parse_failure", raw=stdout)
+    if not isinstance(parsed, dict):
+        return SubmitResult(kind="parse_failure", raw=stdout)
+
+    output_data = parsed.get("output") if isinstance(parsed.get("output"), dict) else {}
+    error_type = parsed.get("error_type") or output_data.get("error_type")
+
+    if error_type == "missing_models":
+        missing = parsed.get("missing_models") or output_data.get("missing_models") or []
+        message = (parsed.get("error_message")
+                   or output_data.get("error_message")
+                   or "Missing models")
+        return SubmitResult(
+            kind="missing_models",
+            parsed=parsed,
+            missing_models=list(missing),
+            error_type=error_type,
+            error_message=message,
+        )
+
+    if error_type:
+        message = (parsed.get("error_message")
+                   or output_data.get("error_message")
+                   or error_type)
+        return SubmitResult(
+            kind="structured_error",
+            parsed=parsed,
+            error_type=error_type,
+            error_message=message,
+        )
+
+    if (parsed.get("ok") is False
+            or output_data.get("ok") is False
+            or parsed.get("status") == "error"
+            or output_data.get("status") == "error"):
+        message = (parsed.get("error_message")
+                   or output_data.get("error_message")
+                   or parsed.get("error")
+                   or output_data.get("error")
+                   or "comfy-gen returned an error")
+        return SubmitResult(
+            kind="structured_error",
+            parsed=parsed,
+            error_type="ok_false",
+            error_message=str(message),
+        )
+
+    return SubmitResult(kind="success", parsed=parsed)
+
+
 def _parse_progress_line(line: str) -> dict[str, Any] | None:
     """Parse a comfy-gen stderr progress line into structured data."""
     m = _PROGRESS_RE.match(line.strip())
@@ -1120,7 +1311,8 @@ def _run_comfy_job(job_id: str, workflow_path: str, file_inputs: dict[str, str],
         services._update_job(job_id, status="SUBMITTING")
 
         # Build comfy-gen command
-        cmd = ["comfy-gen", "submit", workflow_path, "--timeout", str(config.POLL_TIMEOUT_SEC)]
+        comfy_gen = comfy_gen_cli.resolve_comfy_gen()
+        cmd = comfy_gen.command("submit", workflow_path, "--timeout", str(config.POLL_TIMEOUT_SEC))
         if endpoint_id:
             cmd.extend(["--endpoint-id", endpoint_id])
         for node_id, local_path in file_inputs.items():
@@ -1133,99 +1325,96 @@ def _run_comfy_job(job_id: str, workflow_path: str, file_inputs: dict[str, str],
         print(f"[comfy-gen] Job {job_id} overrides: {json.dumps(overrides, default=str)}", flush=True)
 
         # Run as subprocess, streaming stderr for progress
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        env_ctx = comfy_gen_cli.settings_subprocess_env(endpoint_id=endpoint_id, require_runpod=False)
+        with env_ctx as env:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
 
-        # Store process reference so cancel endpoint can kill it
-        with state.JOBS_LOCK:
-            if job_id in state.JOBS:
-                state.JOBS[job_id]["_proc"] = proc
+            # Store process reference so cancel endpoint can kill it
+            with state.JOBS_LOCK:
+                if job_id in state.JOBS:
+                    state.JOBS[job_id]["_proc"] = proc
 
-        services._update_job(job_id, status="RUNNING")
+            services._update_job(job_id, status="RUNNING")
 
-        # Read stderr line by line for progress updates
-        assert proc.stderr is not None
-        stderr_errors: list[str] = []
-        for line in proc.stderr:
-            line = line.strip()
-            if not line:
-                continue
-            progress = _parse_progress_line(line)
-            if progress:
-                services._update_job(job_id, **progress)
-            elif "IN_QUEUE" in line:
-                services._update_job(job_id, remote_status="IN_QUEUE",
-                                     progress_stage="queue", progress_message="In queue...")
-            elif "IN_PROGRESS" in line:
-                services._update_job(job_id, remote_status="IN_PROGRESS",
-                                     progress_stage="running", progress_message="Running...")
-            elif "Uploading" in line:
-                services._update_job(job_id, progress_stage="upload", progress_message="Uploading inputs...")
-            elif "Submitting" in line:
-                services._update_job(job_id, progress_stage="submit", progress_message="Submitting...")
-            elif "Job submitted" in line:
-                # Extract RunPod job ID: "Job submitted: <remote_id>"
-                match = re.search(r"Job submitted:\s*(\S+)", line)
-                if match:
-                    services._update_job(job_id, remote_job_id=match.group(1))
-                services._update_job(job_id, progress_stage="queue", progress_message="Waiting for worker...")
-            # Capture validation/error lines from stderr
-            elif any(kw in line for kw in ("Failed to validate", "Value not in list",
-                                            "not in list", "Error:", "ERROR")):
-                stderr_errors.append(line)
+            # Read stderr line by line for progress updates
+            assert proc.stderr is not None
+            stderr_errors: list[str] = []
+            for line in proc.stderr:
+                line = line.strip()
+                if not line:
+                    continue
+                progress = _parse_progress_line(line)
+                if progress:
+                    services._update_job(job_id, **progress)
+                elif "IN_QUEUE" in line:
+                    services._update_job(job_id, remote_status="IN_QUEUE",
+                                         progress_stage="queue", progress_message="In queue...")
+                elif "IN_PROGRESS" in line:
+                    services._update_job(job_id, remote_status="IN_PROGRESS",
+                                         progress_stage="running", progress_message="Running...")
+                elif "Uploading" in line:
+                    services._update_job(job_id, progress_stage="upload", progress_message="Uploading inputs...")
+                elif "Submitting" in line:
+                    services._update_job(job_id, progress_stage="submit", progress_message="Submitting...")
+                elif "Job submitted" in line:
+                    # Extract RunPod job ID: "Job submitted: <remote_id>"
+                    match = re.search(r"Job submitted:\s*(\S+)", line)
+                    if match:
+                        services._update_job(job_id, remote_job_id=match.group(1))
+                    services._update_job(job_id, progress_stage="queue", progress_message="Waiting for worker...")
+                # Capture validation/error lines from stderr
+                elif any(kw in line for kw in ("Failed to validate", "Value not in list",
+                                                "not in list", "Error:", "ERROR")):
+                    stderr_errors.append(line)
 
-        proc.wait()
-        assert proc.stdout is not None
-        stdout = proc.stdout.read()
+            proc.wait()
+            assert proc.stdout is not None
+            stdout = proc.stdout.read()
 
-        if proc.returncode != 0:
-            error_msg = stdout.strip() if stdout.strip() else f"comfy-gen exited with code {proc.returncode}"
-            # Try to extract structured error from JSON
-            try:
-                err_data = json.loads(stdout)
-                # Check for missing_models structured error
-                if err_data.get("error_type") == "missing_models":
-                    missing = err_data.get("missing_models", [])
-                    error_msg = err_data.get("error_message", error_msg)
-                    services._update_job(job_id, status="FAILED", error=error_msg,
-                                         missing_models=missing,
-                                         elapsed_seconds=round(time.time() - t0, 3))
-                    return
-                error_msg = err_data.get("error_message") or err_data.get("error", error_msg)
-            except (json.JSONDecodeError, ValueError):
-                pass
-            services._update_job(job_id, status="FAILED", error=error_msg,
-                                 elapsed_seconds=round(time.time() - t0, 3))
-            return
+        # Single parse+classify pass — works for rc==0 AND rc!=0, surfacing
+        # any structured error (missing_models, future error_types) before
+        # falling back to exit-code-based generic failure messages.
+        classification = _classify_submit_stdout(stdout)
+        elapsed = round(time.time() - t0, 3)
 
-        # Parse JSON output from stdout
-        try:
-            result = json.loads(stdout)
-        except (json.JSONDecodeError, ValueError):
+        if classification.kind == "missing_models":
             services._update_job(job_id, status="FAILED",
-                                 error=f"Invalid JSON from comfy-gen: {stdout[:500]}",
-                                 elapsed_seconds=round(time.time() - t0, 3))
+                                 error=classification.error_message,
+                                 missing_models=classification.missing_models,
+                                 elapsed_seconds=elapsed)
             return
+
+        if classification.kind == "structured_error":
+            services._update_job(job_id, status="FAILED",
+                                 error=classification.error_message,
+                                 elapsed_seconds=elapsed)
+            return
+
+        if classification.kind in ("parse_failure", "empty"):
+            if proc.returncode != 0:
+                error_msg = (stdout.strip()
+                             or f"comfy-gen exited with code {proc.returncode}")
+            else:
+                error_msg = (f"Invalid JSON from comfy-gen: {stdout[:500]}"
+                             if classification.kind == "parse_failure"
+                             else "comfy-gen returned empty output")
+            services._update_job(job_id, status="FAILED", error=error_msg,
+                                 elapsed_seconds=elapsed)
+            return
+
+        # kind == "success" — proceed with the result envelope.
+        result = classification.parsed
 
         # Extract output URL from comfy-gen result
         output_data = result.get("output", {})
         media_url = output_data.get("url", "")
         if not media_url:
-            # Check for missing_models structured error from comfy-gen
-            error_type = result.get("error_type") or output_data.get("error_type")
-            if error_type == "missing_models":
-                missing = result.get("missing_models") or output_data.get("missing_models") or []
-                error_msg = result.get("error_message") or output_data.get("error_message") or "Missing models"
-                services._update_job(job_id, status="FAILED",
-                                     error=error_msg,
-                                     missing_models=missing,
-                                     elapsed_seconds=round(time.time() - t0, 3))
-                return
-
             # Build a readable error from available info
             error_parts: list[str] = []
 
@@ -1279,8 +1468,15 @@ def _run_comfy_job(job_id: str, workflow_path: str, file_inputs: dict[str, str],
             services._update_job(job_id, local_file=str(local_path),
                                  local_video_url=local_url, local_image_url=local_url)
 
+            # Extract prompt from overrides (keys like "65.text") if comfy-gen didn't return it
+            override_prompt = output_data.get("prompt", "")
+            if not override_prompt and overrides:
+                text_vals = [v for k, v in overrides.items() if k.endswith(".text") and v.strip()]
+                if text_vals:
+                    override_prompt = text_vals[0]
+
             meta = media_meta.build_generation_meta(
-                prompt=output_data.get("prompt", ""),
+                prompt=override_prompt,
                 negative_prompt=output_data.get("negative_prompt", ""),
                 seed=seed,
                 model=output_data.get("model_cls", ""),
@@ -1432,6 +1628,81 @@ async def parse_workflow(request: Request) -> JSONResponse:
     })
 
 
+def _insert_lora_nodes(workflow: dict, added: list[dict]) -> dict:
+    """Splice runtime-added LoRA loaders into the workflow.
+
+    Each entry: {chain_anchor, class_type, lora_name, strength_model, strength_clip?}.
+    The new loader is inserted at the *current* tail of the chain that starts
+    at `chain_anchor` — i.e. walk forward through LoRA loaders that consume the
+    anchor's MODEL output until none do, then splice after that node. This
+    means multiple entries sharing an anchor stack in input order.
+    """
+    if not added:
+        return workflow
+
+    def _alloc_id() -> str:
+        used = {int(k) for k in workflow.keys() if str(k).isdigit()}
+        return str((max(used) + 1) if used else 1)
+
+    def _walk_to_tail(anchor_id: str) -> str:
+        current = anchor_id
+        while True:
+            nxt = None
+            for nid, node in workflow.items():
+                if not isinstance(node, dict):
+                    continue
+                if node.get("class_type") not in _LORA_CLASS_TYPES:
+                    continue
+                m = node.get("inputs", {}).get("model")
+                if isinstance(m, list) and len(m) >= 2 and str(m[0]) == str(current):
+                    nxt = nid
+                    break
+            if nxt is None:
+                return current
+            current = nxt
+
+    for entry in added:
+        anchor = str(entry.get("chain_anchor", ""))
+        if anchor not in workflow:
+            continue
+        anchor_node = workflow[anchor]
+        if not isinstance(anchor_node, dict) or anchor_node.get("class_type") not in _LORA_CLASS_TYPES:
+            continue
+        tail_id = _walk_to_tail(anchor)
+        class_type = entry.get("class_type") or anchor_node.get("class_type")
+        new_id = _alloc_id()
+        new_inputs: dict[str, object] = {
+            "lora_name": entry.get("lora_name", ""),
+            "strength_model": float(entry.get("strength_model", 1.0)),
+            "model": [tail_id, 0],
+        }
+        if class_type == "LoraLoader":
+            new_inputs["strength_clip"] = float(entry.get("strength_clip", entry.get("strength_model", 1.0)))
+            new_inputs["clip"] = [tail_id, 1]
+        workflow[new_id] = {
+            "class_type": class_type,
+            "inputs": new_inputs,
+            "_meta": {"title": f"Load LoRA (added: {entry.get('lora_name', '')})"},
+        }
+        # Rewire downstream consumers of tail's MODEL (index 0) and CLIP (index 1) to new node
+        for nid, node in workflow.items():
+            if nid in (new_id, tail_id):
+                continue
+            if not isinstance(node, dict):
+                continue
+            for field, value in node.get("inputs", {}).items():
+                if not isinstance(value, list) or len(value) != 2:
+                    continue
+                if str(value[0]) != str(tail_id):
+                    continue
+                if value[1] == 0:
+                    node["inputs"][field] = [new_id, 0]
+                elif value[1] == 1 and class_type == "LoraLoader":
+                    node["inputs"][field] = [new_id, 1]
+
+    return workflow
+
+
 def _bypass_lora_nodes(workflow: dict, bypass_node_ids: list[str]) -> dict:
     """Bypass LoRA loader nodes by rewiring downstream references to the LoRA's inputs.
 
@@ -1476,11 +1747,16 @@ async def run(request: Request) -> JSONResponse:
     raw_file_inputs = body.get("file_inputs", {})  # {node_id: {field, media_url}}
     raw_overrides = body.get("overrides", {})  # {"node_id.param": "value"}
     bypass_loras = body.get("bypass_loras", [])  # list of node_id strings to bypass
+    added_loras = body.get("added_loras", [])  # list of {chain_anchor, class_type, lora_name, strength_model, strength_clip?}
     endpoint_id = str(body.get("endpoint_id") or config.RUNPOD_ENDPOINT_ID or "").strip()
 
-    # Apply LoRA bypass before processing
-    if bypass_loras:
-        workflow = _bypass_lora_nodes(copy.deepcopy(workflow), bypass_loras)
+    # Apply LoRA bypass + insertion before processing
+    if bypass_loras or added_loras:
+        workflow = copy.deepcopy(workflow)
+        if bypass_loras:
+            workflow = _bypass_lora_nodes(workflow, bypass_loras)
+        if added_loras:
+            workflow = _insert_lora_nodes(workflow, added_loras)
 
     if not workflow:
         return JSONResponse({"ok": False, "error": "workflow is required"}, status_code=400)
@@ -1564,24 +1840,50 @@ def cancel(job_id: str) -> JSONResponse:
                 pass
         print(f"[comfy-gen] Killed subprocess for job {job_id}", flush=True)
 
-    # Cancel the remote RunPod job
+    # Cancel the remote RunPod job. The UI distinguishes outcomes so it
+    # can offer retry only for timeout (the common RunPod-slow case)
+    # without retrying genuine errors.
     cancelled_remote = False
+    remote_cancel_status = "no_remote_id"
+    remote_cancel_error = ""
     if remote_job_id:
         try:
-            cmd = ["comfy-gen", "cancel", remote_job_id]
+            comfy_gen = comfy_gen_cli.resolve_comfy_gen()
+            cmd = comfy_gen.command("cancel", remote_job_id)
             if endpoint_id:
                 cmd.extend(["--endpoint-id", endpoint_id])
             print(f"[comfy-gen] Cancel command: {' '.join(cmd)}", flush=True)
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            cancelled_remote = True
-            print(f"[comfy-gen] Cancelled remote job {remote_job_id} for {job_id}", flush=True)
+            with comfy_gen_cli.settings_subprocess_env(endpoint_id=endpoint_id, require_runpod=False) as env:
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
+            if result.returncode == 0:
+                cancelled_remote = True
+                remote_cancel_status = "ok"
+                print(f"[comfy-gen] Cancelled remote job {remote_job_id} for {job_id}", flush=True)
+            else:
+                remote_cancel_status = "error"
+                remote_cancel_error = (result.stderr.strip() or result.stdout.strip()
+                                       or f"exit {result.returncode}")
+                print(f"[comfy-gen] Cancel exit {result.returncode}: {remote_cancel_error}", flush=True)
             if result.stdout.strip():
                 print(f"[comfy-gen] Cancel stdout: {result.stdout.strip()}", flush=True)
             if result.stderr.strip():
                 print(f"[comfy-gen] Cancel stderr: {result.stderr.strip()}", flush=True)
+        except subprocess.TimeoutExpired:
+            remote_cancel_status = "timeout"
+            remote_cancel_error = "RunPod cancel API did not respond within 30s"
+            print(f"[comfy-gen] Cancel timeout for remote job {remote_job_id}", flush=True)
         except Exception as e:
+            remote_cancel_status = "error"
+            remote_cancel_error = str(e)
             print(f"[comfy-gen] Failed to cancel remote job {remote_job_id}: {e}", flush=True)
 
     services._update_job(job_id, status="CANCELLED", error="Cancelled by user")
 
-    return JSONResponse({"ok": True, "cancelled_remote": cancelled_remote})
+    response: dict[str, Any] = {
+        "ok": True,
+        "cancelled_remote": cancelled_remote,
+        "remote_cancel_status": remote_cancel_status,
+    }
+    if remote_cancel_error:
+        response["remote_cancel_error"] = remote_cancel_error
+    return JSONResponse(response)

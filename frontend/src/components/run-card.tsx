@@ -9,6 +9,9 @@ import { AdaptiveImageFrame, AdaptiveVideoFrame } from '@/components/adaptive-me
 import { usePipelineTabs } from '@/lib/pipeline/tabs-context'
 import { deleteRun, toggleRunFavorite } from '@/lib/api'
 import type { RunEntry, BlockResult } from '@/lib/types'
+import { extractComfyGenPresetLabels } from '@/lib/runs/preset-labels'
+import { SubmitToCivitaiModal } from '@/components/civitai/submit-modal'
+import { extractShareableArtifact } from '@/components/civitai/extract-shareable'
 
 const VIDEO_EXTENSIONS = ['.mp4', '.webm', '.mov', '.m4v', '.mkv', '.avi']
 const AUDIO_EXTENSIONS = ['.mp3', '.wav', '.aac', '.m4a', '.ogg', '.flac']
@@ -36,7 +39,7 @@ function formatDuration(ms: number): string {
   return `${m}m ${rem}s`
 }
 
-function formatRelativeTime(iso: string): string {
+export function formatRelativeTime(iso: string): string {
   const diff = Date.now() - new Date(iso).getTime()
   const mins = Math.floor(diff / 60000)
   if (mins < 1) return 'just now'
@@ -76,13 +79,32 @@ function classifyUrl(url: string): 'video' | 'audio' | 'image' | 'file' {
   return 'file'
 }
 
-/** Find the primary artifact from block results (scan in reverse: video > image > prompt > any). */
-function findPrimaryArtifact(results: BlockResult[]): { kind: string; value: unknown; label: string; blockIndex: number } | null {
-  const priority = ['video', 'image', 'prompt']
+/** True when a `loras` output is a trained downloadable LoRA (LoRA Train),
+ *  not a LoRA Selector workflow config. */
+export function looksLikeTrainedLora(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length === 0) return false
+  const head = value[0] as Record<string, unknown> | null
+  if (!head || typeof head !== 'object') return false
+  return typeof head.url === 'string' || typeof head.filename === 'string'
+}
+
+/** Find the primary artifact from block results (scan in reverse: lora > dataset > video > image > prompt > any). */
+export function findPrimaryArtifact(results: BlockResult[]): { kind: string; value: unknown; label: string; blockIndex: number; siblings: Record<string, { kind: string; value: unknown }> } | null {
+  const priority = ['loras', 'lora', 'dataset', 'video', 'image', 'prompt']
   for (const kind of priority) {
     for (let i = results.length - 1; i >= 0; i--) {
       for (const [, out] of Object.entries(results[i].outputs)) {
-        if (out.kind === kind) return { kind: out.kind, value: out.value, label: results[i].block_label, blockIndex: results[i].block_index }
+        if (out.kind !== kind) continue
+        if ((kind === 'loras' || kind === 'lora') && !looksLikeTrainedLora(out.value)) {
+          continue
+        }
+        return {
+          kind: out.kind,
+          value: out.value,
+          label: results[i].block_label,
+          blockIndex: results[i].block_index,
+          siblings: results[i].outputs,
+        }
       }
     }
   }
@@ -91,7 +113,13 @@ function findPrimaryArtifact(results: BlockResult[]): { kind: string; value: unk
     const entries = Object.entries(results[i].outputs)
     if (entries.length > 0) {
       const [, out] = entries[0]
-      return { kind: out.kind, value: out.value, label: results[i].block_label, blockIndex: results[i].block_index }
+      return {
+        kind: out.kind,
+        value: out.value,
+        label: results[i].block_label,
+        blockIndex: results[i].block_index,
+        siblings: results[i].outputs,
+      }
     }
   }
   return null
@@ -132,7 +160,9 @@ function UrlArtifact({ url }: { url: string }) {
   if (type === 'audio') {
     return (
       <div className="rounded border border-border/50 p-2">
-        <audio src={url} controls className="w-full" preload="metadata" />
+        <audio src={url} controls aria-label="Audio artifact" className="w-full" preload="metadata">
+          <track kind="captions" />
+        </audio>
       </div>
     )
   }
@@ -286,8 +316,6 @@ function MetadataRow({ label, value }: { label: string; value: string }) {
   )
 }
 
-const VIEWER_BLOCK_TYPES = new Set(['imageViewer', 'videoViewer'])
-
 function UrlArtifactGallery({ urls, selectedIndex: externalIndex, onIndexChange }: { urls: string[]; selectedIndex?: number; onIndexChange?: (i: number) => void }) {
   const [internalIndex, setInternalIndex] = useState(0)
   const selectedIndex = externalIndex ?? internalIndex
@@ -339,7 +367,7 @@ function UrlArtifactGallery({ urls, selectedIndex: externalIndex, onIndexChange 
   )
 }
 
-function ArtifactPreview({ kind, value, galleryIndex, onGalleryIndexChange }: { kind: string; value: unknown; galleryIndex?: number; onGalleryIndexChange?: (i: number) => void }) {
+function ArtifactPreview({ kind, value, galleryIndex, onGalleryIndexChange, siblings }: { kind: string; value: unknown; galleryIndex?: number; onGalleryIndexChange?: (i: number) => void; siblings?: Record<string, { kind: string; value: unknown }> }) {
   if (value == null) {
     return (
       <div className="w-full h-16 bg-muted/30 rounded flex items-center justify-center">
@@ -374,6 +402,30 @@ function ArtifactPreview({ kind, value, galleryIndex, onGalleryIndexChange }: { 
           </pre>
         </details>
       )
+    case 'dataset': {
+      const ds = (value && typeof value === 'object') ? (value as { name?: string; id?: string; images?: unknown; manifest?: Record<string, unknown> }) : null
+      const images = Array.isArray(ds?.images) ? ds!.images.filter((v): v is string => typeof v === 'string') : []
+      const thumbs = images.slice(0, 4)
+      const dsName = ds?.name || ds?.id || 'Dataset'
+      const provider = (ds?.manifest as { provider?: string } | undefined)?.provider
+      if (thumbs.length === 0) return <JsonArtifact value={value} />
+      return (
+        <div className="space-y-2">
+          <div className="relative grid grid-cols-2 gap-0.5 rounded overflow-hidden border border-border/40">
+            {thumbs.map((u, i) => (
+              <img key={i} src={u} alt={`${dsName} ${i + 1}`} className="aspect-square w-full object-cover bg-muted/30" />
+            ))}
+            <span className="absolute top-1 right-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] text-white font-medium">
+              {images.length} imgs
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium truncate">{dsName}</span>
+            {provider && <Badge variant="secondary" className="text-[9px] shrink-0">{provider}</Badge>}
+          </div>
+        </div>
+      )
+    }
     case 'image':
       if (Array.isArray(value)) {
         const entries = value.filter((v): v is string => typeof v === 'string')
@@ -388,15 +440,88 @@ function ArtifactPreview({ kind, value, galleryIndex, onGalleryIndexChange }: { 
       }
       if (typeof value === 'string') return <UrlArtifact url={value} />
       return <JsonArtifact value={value} />
+    case 'lora':
     case 'loras': {
       const loras = Array.isArray(value) ? value : []
+      // Two shapes in the wild:
+      //  - {name, strength}  — from LoRA Selector (workflow composition)
+      //  - {filename, url, noise_variant}  — from LoRA Train (downloadable artifact)
+      const isTrained = loras.length > 0
+        && typeof (loras[0] as Record<string, unknown>)?.filename === 'string'
+      if (!isTrained) {
+        return (
+          <div className="flex flex-wrap gap-1">
+            {loras.map((l: { name?: string }, i: number) => {
+              const badgeName = String(l?.name ?? `lora_${i + 1}`)
+              return (
+                <Badge key={badgeName} variant="secondary" className="text-[10px]">
+                  {badgeName.replace('.safetensors', '')}
+                </Badge>
+              )
+            })}
+          </div>
+        )
+      }
+      // Sibling metadata (from lora_train block's `metadata` output) gives
+      // trigger word + dataset thumbnail + epoch/step/loss for a rich card.
+      const metaOut = siblings && Object.values(siblings).find((o) => o.kind === 'metadata')
+      const meta = (metaOut?.value && typeof metaOut.value === 'object'
+        ? metaOut.value as Record<string, unknown>
+        : {}) as Record<string, unknown>
+      const trigger = typeof meta.trigger_word === 'string' ? meta.trigger_word : ''
+      const model = typeof meta.model === 'string' ? meta.model : ''
+      const dsName = typeof meta.dataset_name === 'string' ? meta.dataset_name : ''
+      const dsThumb = typeof meta.dataset_thumb_url === 'string' ? meta.dataset_thumb_url : ''
+      const epDone = typeof meta.epochs_done === 'number' ? meta.epochs_done : null
+      const epTotal = typeof meta.epochs_total === 'number' ? meta.epochs_total : null
+      const stDone = typeof meta.steps_done === 'number' ? meta.steps_done : null
+      const stTotal = typeof meta.steps_total === 'number' ? meta.steps_total : null
+      const loss = typeof meta.final_loss === 'number' ? meta.final_loss : null
+      const elapsed = typeof meta.elapsed_seconds === 'number' ? meta.elapsed_seconds : null
+      const fmtElapsed = (s: number) => s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`
       return (
-        <div className="flex flex-wrap gap-1">
-          {loras.map((l: { name?: string }, i: number) => (
-            <Badge key={i} variant="secondary" className="text-[10px]">
-              {String(l?.name ?? 'LoRA').replace('.safetensors', '')}
-            </Badge>
-          ))}
+        <div className="rounded border border-violet-500/30 bg-violet-500/5 p-2 space-y-2">
+          <div className="flex items-center gap-2">
+            {dsThumb ? (
+              <img src={dsThumb} alt="" className="size-12 rounded object-cover bg-muted/40 shrink-0" loading="lazy" />
+            ) : (
+              <div className="size-12 rounded bg-violet-500/10 flex items-center justify-center shrink-0">
+                <span className="text-[9px] text-violet-300 font-mono">LoRA</span>
+              </div>
+            )}
+            <div className="min-w-0 flex-1">
+              {trigger && (
+                <p className="text-[11px] font-medium font-mono truncate">{trigger}</p>
+              )}
+              <p className="text-[10px] text-muted-foreground truncate">
+                {model || 'lora'}{dsName ? ` · ${dsName}` : ''}
+              </p>
+              <p className="text-[10px] text-muted-foreground">
+                {loras.length} file{loras.length === 1 ? '' : 's'}
+                {epDone != null && epTotal != null && ` · ${epDone}/${epTotal} ep`}
+                {stDone != null && stTotal != null && ` · ${stDone}/${stTotal} st`}
+                {loss != null && ` · loss ${loss.toFixed(3)}`}
+                {elapsed != null && ` · ${fmtElapsed(elapsed)}`}
+              </p>
+            </div>
+          </div>
+          <div className="space-y-0.5 pt-1 border-t border-violet-500/20">
+            {loras.map((l: { filename?: string; url?: string; noise_variant?: string }, i: number) => {
+              const fn = String(l?.filename ?? `lora_${i + 1}.safetensors`)
+              const url = String(l?.url ?? '')
+              const variant = l?.noise_variant ? ` (${l.noise_variant})` : ''
+              return url ? (
+                <a key={fn} href={url} target="_blank" rel="noreferrer"
+                  className="block text-[10px] text-blue-400 hover:text-blue-300 truncate font-mono">
+                  ↓ {fn}{variant}
+                </a>
+              ) : (
+                <p key={fn} className="text-[10px] text-muted-foreground truncate font-mono">
+                  {fn}{variant}
+                </p>
+              )
+            })}
+          </div>
         </div>
       )
     }
@@ -433,6 +558,13 @@ export function RunCard({ run, onDeleted, onFavoriteToggled }: RunCardProps) {
   const [deleting, setDeleting] = useState(false)
   const [fav, setFav] = useState(run.favorited ?? false)
   const [galleryIndex, setGalleryIndex] = useState(0)
+  const [civitaiOpen, setCivitaiOpen] = useState(false)
+
+  // Only show the CivitAI submit button when the run actually has shareable
+  // image/video output. Otherwise the modal would just render "nothing to
+  // share" — surface that earlier.
+  const shareable = extractShareableArtifact(run)
+  const canSubmitToCivitai = shareable !== null
 
   const primary = findPrimaryArtifact(run.block_results)
 
@@ -466,7 +598,7 @@ export function RunCard({ run, onDeleted, onFavoriteToggled }: RunCardProps) {
       {/* Primary artifact preview */}
       {primary && (
         <div className="p-3 pb-0">
-          <ArtifactPreview kind={primary.kind} value={primary.value} galleryIndex={galleryIndex} onGalleryIndexChange={setGalleryIndex} />
+          <ArtifactPreview kind={primary.kind} value={primary.value} galleryIndex={galleryIndex} onGalleryIndexChange={setGalleryIndex} siblings={primary.siblings} />
         </div>
       )}
 
@@ -498,53 +630,39 @@ export function RunCard({ run, onDeleted, onFavoriteToggled }: RunCardProps) {
           ))}
         </div>
 
+        {/* sgs-ui-10h: preset / workflow lineage row. One line per ComfyGen
+            block in the snapshot that had a workflow loaded (preset or
+            user-uploaded). Hidden entirely when no labels are available. */}
+        {(() => {
+          const presetLabels = extractComfyGenPresetLabels(run.flow_snapshot)
+          if (presetLabels.length === 0) return null
+          return (
+            <div className="space-y-0.5 text-[10px] text-muted-foreground">
+              {presetLabels.map((label) => (
+                <div key={label} className="truncate">
+                  <span className="font-medium text-foreground/80">Preset:</span>{' '}
+                  {label}
+                </div>
+              ))}
+            </div>
+          )
+        })()}
+
         {/* Expanded block outputs */}
         {expanded && (
           <div className="space-y-2 pt-1 border-t border-border/50">
-            {run.block_results
-              .filter((br) => {
-                // Hide the viewer that is the primary artifact (already shown above)
-                if (VIEWER_BLOCK_TYPES.has(br.block_type) && br.block_index === primary?.blockIndex) return false
-                return true
-              })
-              .map((br) => {
+            {run.block_results.map((br) => {
               const outputEntries = Object.entries(br.outputs)
               if (outputEntries.length === 0) return null
 
-              // Viewer blocks (non-primary): show as collapsible media row
-              if (VIEWER_BLOCK_TYPES.has(br.block_type)) {
-                const mediaOut = outputEntries.find(([, out]) => out.kind === 'image' || out.kind === 'video')
-                if (!mediaOut) return null
-                const isVideo = mediaOut[1].kind === 'video'
-                return (
-                  <details key={br.block_index} className="rounded border border-border/50">
-                    <summary className="flex items-center gap-2 px-2 py-1.5 cursor-pointer text-[10px] text-muted-foreground hover:text-foreground">
-                      <svg className="w-3 h-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        {isVideo ? (
-                          <><rect x="2" y="2" width="20" height="20" rx="2"/><polygon points="10 8 16 12 10 16 10 8"/></>
-                        ) : (
-                          <><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></>
-                        )}
-                      </svg>
-                      {br.block_index + 1}. {br.block_label}
-                    </summary>
-                    <div className="px-2 pb-2">
-                      {(() => {
-                        const val = mediaOut[1].value
-                        if (Array.isArray(val)) {
-                          const url = val[galleryIndex] ?? val[0]
-                          return typeof url === 'string' ? <UrlArtifact url={url} /> : null
-                        }
-                        return typeof val === 'string' ? <UrlArtifact url={val} /> : null
-                      })()}
-                    </div>
-                  </details>
-                )
-              }
-
-              // Render metadata port as formatted key-value
               const metaEntry = outputEntries.find(([, out]) => out.kind === 'metadata')
-              const otherEntries = outputEntries.filter(([, out]) => out.kind !== 'metadata')
+              const mediaEntry = outputEntries.find(([, out]) => out.kind === 'image' || out.kind === 'video')
+              const otherEntries = outputEntries.filter(([, out]) => out.kind !== 'metadata' && out.kind !== 'image' && out.kind !== 'video')
+              const isPrimaryBlock = br.block_index === primary?.blockIndex
+              const showMedia = mediaEntry && !isPrimaryBlock
+
+              // Primary block with media-only output is already shown at the top — skip entirely.
+              if (isPrimaryBlock && !metaEntry && otherEntries.length === 0) return null
 
               return (
                 <div key={br.block_index} className="space-y-1">
@@ -556,15 +674,38 @@ export function RunCard({ run, onDeleted, onFavoriteToggled }: RunCardProps) {
                       ? <MetadataArtifact value={(metaEntry[1].value as unknown[])[galleryIndex] ?? metaEntry[1].value[0]} />
                       : <MetadataArtifact value={metaEntry[1].value} />
                   )}
-                  {otherEntries.map(([portName, out]) => {
-                    // Skip image/video outputs that duplicate the primary artifact
-                    if (out.kind === 'image' || out.kind === 'video') return null
+                  {showMedia && mediaEntry && (() => {
+                    const isVideo = mediaEntry[1].kind === 'video'
                     return (
-                      <div key={portName}>
-                        <ArtifactPreview kind={out.kind} value={out.value} />
-                      </div>
+                      <details className="rounded border border-border/50">
+                        <summary className="flex items-center gap-2 px-2 py-1.5 cursor-pointer text-[10px] text-muted-foreground hover:text-foreground">
+                          <svg className="size-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            {isVideo ? (
+                              <><rect x="2" y="2" width="20" height="20" rx="2"/><polygon points="10 8 16 12 10 16 10 8"/></>
+                            ) : (
+                              <><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></>
+                            )}
+                          </svg>
+                          {isVideo ? 'Video' : 'Image'} output
+                        </summary>
+                        <div className="px-2 pb-2">
+                          {(() => {
+                            const val = mediaEntry[1].value
+                            if (Array.isArray(val)) {
+                              const url = val[galleryIndex] ?? val[0]
+                              return typeof url === 'string' ? <UrlArtifact url={url} /> : null
+                            }
+                            return typeof val === 'string' ? <UrlArtifact url={val} /> : null
+                          })()}
+                        </div>
+                      </details>
                     )
-                  })}
+                  })()}
+                  {otherEntries.map(([portName, out]) => (
+                    <div key={portName}>
+                      <ArtifactPreview kind={out.kind} value={out.value} />
+                    </div>
+                  ))}
                 </div>
               )
             })}
@@ -576,6 +717,17 @@ export function RunCard({ run, onDeleted, onFavoriteToggled }: RunCardProps) {
           <Button variant="outline" size="sm" className="h-7 text-xs flex-1" onClick={handleRestore}>
             Restore
           </Button>
+          {canSubmitToCivitai && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 text-xs"
+              onClick={() => setCivitaiOpen(true)}
+              title="Submit this artifact to CivitAI"
+            >
+              Submit to CivitAI
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="sm"
@@ -587,26 +739,29 @@ export function RunCard({ run, onDeleted, onFavoriteToggled }: RunCardProps) {
           <Button
             variant="ghost"
             size="icon"
-            className={`h-7 w-7 ${fav ? 'text-amber-400' : 'text-muted-foreground hover:text-amber-400'}`}
+            className={`size-7 ${fav ? 'text-amber-400' : 'text-muted-foreground hover:text-amber-400'}`}
             onClick={handleToggleFavorite}
           >
-            <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill={fav ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <svg className="size-3.5" viewBox="0 0 24 24" fill={fav ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
             </svg>
           </Button>
           <Button
             variant="ghost"
             size="icon"
-            className="h-7 w-7 text-muted-foreground hover:text-red-400"
+            className="size-7 text-muted-foreground hover:text-red-400"
             onClick={handleDelete}
             disabled={deleting}
           >
-            <svg className="w-3 h-3" viewBox="0 0 12 12" fill="currentColor">
+            <svg className="size-3" viewBox="0 0 12 12" fill="currentColor">
               <path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" strokeWidth="1.5" fill="none" />
             </svg>
           </Button>
         </div>
       </CardContent>
+      {canSubmitToCivitai && (
+        <SubmitToCivitaiModal run={run} open={civitaiOpen} onOpenChange={setCivitaiOpen} />
+      )}
     </Card>
   )
 }

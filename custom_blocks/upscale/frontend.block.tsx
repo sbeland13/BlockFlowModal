@@ -8,6 +8,7 @@ import {
   clearPendingServerlessRun,
   type PendingServerlessRun,
 } from '@/lib/pipeline/serverless-pending'
+import { toDisplayUrls as toDisplayVideoUrls } from '@/lib/video-ref'
 import {
   setPersistedBlockStatus,
   startNewPollingRun,
@@ -17,6 +18,7 @@ import {
 } from '@/lib/pipeline/serverless-poller'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { ProviderMissingCard } from '@/components/pipeline/provider-missing-card'
 import {
   Select,
   SelectContent,
@@ -30,7 +32,6 @@ import {
   type BlockComponentProps,
 } from '@/lib/pipeline/registry'
 
-const TOPAZ_KEY_STORAGE = 'topaz_api_key'
 const UPSCALE_ENDPOINT = '/api/blocks/upscale/upscale'
 const UPSCALE_SETTINGS_ENDPOINT = '/api/blocks/upscale/settings'
 const UPSCALE_STATUS_ENDPOINT_BASE = '/api/blocks/upscale/status'
@@ -238,16 +239,8 @@ function UpscaleBlock({
   setStatusMessage,
   setExecutionStatus,
 }: BlockComponentProps) {
-  // API key stored in localStorage (sensitive — not sessionStorage)
-  const [apiKey, setApiKeyRaw] = useState(() => {
-    if (typeof window === 'undefined') return ''
-    return localStorage.getItem(TOPAZ_KEY_STORAGE) ?? ''
-  })
-  const setApiKey = useCallback((v: string) => {
-    setApiKeyRaw(v)
-    localStorage.setItem(TOPAZ_KEY_STORAGE, v)
-  }, [])
-  const [hasEnvApiKey, setHasEnvApiKey] = useState(false)
+  const [apiKey, setApiKey] = useState('')
+  const [hasConfiguredApiKey, setHasConfiguredApiKey] = useState(false)
 
   useEffect(() => {
     let cancelled = false
@@ -255,11 +248,11 @@ function UpscaleBlock({
     fetchUpscaleSettings()
       .then((res) => {
         if (cancelled) return
-        setHasEnvApiKey(Boolean(res?.ok && res?.has_env_api_key))
+        setHasConfiguredApiKey(Boolean(res?.ok && (res?.has_api_key || res?.has_env_api_key)))
       })
       .catch(() => {
         if (cancelled) return
-        setHasEnvApiKey(false)
+        setHasConfiguredApiKey(false)
       })
 
     return () => {
@@ -275,8 +268,8 @@ function UpscaleBlock({
   const [compression, setCompression] = useSessionState(`block_${blockId}_compression`, 'Mid')
   const [status, setStatus] = useSessionState(`block_${blockId}_status`, 'Ready')
 
-  const rawVideoInputs = inputs.video
-  const videoInputs = Array.isArray(rawVideoInputs) ? rawVideoInputs : rawVideoInputs != null ? [rawVideoInputs] : undefined
+  const videoUrls = toDisplayVideoUrls(inputs.video)
+  const videoInputs = videoUrls.length > 0 ? videoUrls : undefined
   const latestProgressRef = useRef<PollingProgressEntry<Job>[]>([])
   const [activeJobs, setActiveJobs] = useState<TopazJobExtra[]>([])
 
@@ -385,16 +378,11 @@ function UpscaleBlock({
 
   useEffect(() => {
     registerExecute(async (freshInputs) => {
-      const rawVideo = freshInputs.video
-      const videoArr = Array.isArray(rawVideo) ? rawVideo : rawVideo != null ? [rawVideo] : []
-      const sourceVideos = videoArr
-        .filter((value): value is string => typeof value === 'string')
-        .map((value) => value.trim())
-        .filter((value) => value.length > 0)
+      const sourceVideos = toDisplayVideoUrls(freshInputs.video)
       if (!sourceVideos.length) throw new Error('No video input URLs')
 
-      const key = hasEnvApiKey ? '' : apiKey.trim()
-      if (!hasEnvApiKey && !key) throw new Error('Topaz API key is required')
+      const key = apiKey.trim()
+      if (!hasConfiguredApiKey && !key) throw new Error('Topaz API key is required')
 
       setExecutionStatus?.('running')
       setStatusMessage('Submitting upscale\u2026')
@@ -452,8 +440,12 @@ function UpscaleBlock({
 
   return (
     <div className="space-y-3">
-      {!hasEnvApiKey && !apiKey.trim() && (
-        <span className="text-xs text-yellow-500">TOPAZ_API_KEY missing — configure it in your .env file</span>
+      {!hasConfiguredApiKey && !apiKey.trim() && (
+        <ProviderMissingCard
+          provider="Topaz"
+          credentialLabel="Topaz API key"
+          settingsHint="Settings -> Credentials or paste a one-time key below"
+        />
       )}
       <div className="space-y-1.5">
         <Label className="text-xs">Topaz API Key</Label>
@@ -461,13 +453,12 @@ function UpscaleBlock({
           type="password"
           value={apiKey}
           onChange={(e) => setApiKey(e.target.value)}
-          placeholder={hasEnvApiKey ? 'Already populated from .env (TOPAZ_API_KEY)' : 'Enter API key'}
+          placeholder={hasConfiguredApiKey ? 'Configured in Settings' : 'Enter one-time API key'}
           className="h-7 text-xs"
-          disabled={hasEnvApiKey}
         />
-        {hasEnvApiKey && (
+        {hasConfiguredApiKey && (
           <p className="text-[10px] text-muted-foreground">
-            TOPAZ_API_KEY is loaded from .env on the backend.
+            Topaz API key is configured in Settings.
           </p>
         )}
       </div>
@@ -605,7 +596,7 @@ function UpscaleBlock({
 
 export const blockDef: BlockDef = {
   type: 'upscale',
-  label: 'Video Upscale',
+  label: 'Video Upscale (Topaz)',
   description: 'Upscale videos with Topaz AI models',
   size: 'md',
   canStart: false,
@@ -614,4 +605,3 @@ export const blockDef: BlockDef = {
   configKeys: ['model', 'interpolation_model', 'output_fps', 'resolution', 'encoder', 'compression'],
   component: UpscaleBlock,
 }
-

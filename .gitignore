@@ -8,16 +8,56 @@ venv/
 
 # Runtime data (local only)
 run_history.db
+run_history.db.backup*
 job_history.json
 output/
+output
 prompt_writer_settings.json
+prompt_library.json
+
+# Beads passive export — sync uses refs/dolt/data, jsonl is regenerated
+.beads/interactions.jsonl
+.beads/issues.jsonl
+
+# Top-level worktrees dir (separate from .claude/worktrees/)
+.worktrees/
 
 # Flow data (gitignored, personal pipelines)
 flows/*.flow.json
 
-# Dev artifacts
-architecture.md
+# Private block overlay (local-only blocks that never enter the public OSS build)
+private_blocks/
+# Codegen output for private blocks (regenerated on every `npm run predev`)
+frontend/src/components/pipeline/custom_blocks/generated_private/
+# _register.ts is auto-generated AND its import set depends on whether
+# private_blocks/ exists on the current machine. Committing it caused fresh
+# checkouts to fail with "Module not found: ./generated_private/<slug>" when
+# codegen hadn't populated those files yet.
+frontend/src/components/pipeline/custom_blocks/_register.ts
+
+# Dev artifacts (root-level scratch docs, not the public docs/architecture.md)
+/architecture.md
 frontend/architecture.md
 issues.md
 frontend/issues.md
 logs.txt
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+
+# Screenshots & runtime caches
+BlockFlow_ScreenCapture/
+comfy_gen_info_cache.json
+
+# Agent worktrees
+.claude/worktrees/
+
+# Runtime artifacts from preset installer (sgs-ui-wisp-las.3)
+/preset_install.log
+/preset_manifest_cache.json
+
+
+# CLAUDE.md is local-only (see ~/.claude memory: claude-md-stays-local)
+CLAUDE.md

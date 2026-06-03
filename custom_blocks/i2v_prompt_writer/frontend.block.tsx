@@ -18,6 +18,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
+import { ProviderMissingCard } from '@/components/pipeline/provider-missing-card'
 import { usePromptLibrary } from '@/lib/use-prompt-library'
 import { PromptPickerDropdown, AddPromptDialog } from '@/components/prompt-library-dialog'
 import {
@@ -31,7 +32,6 @@ const SETTINGS_ENDPOINT = '/api/blocks/i2v_prompt_writer/settings'
 const MODELS_ENDPOINT = '/api/blocks/i2v_prompt_writer/models'
 const GENERATE_ENDPOINT = '/api/blocks/i2v_prompt_writer/generate'
 
-const DEFAULT_MAX_VARIANTS = 8
 const DEFAULT_MAX_PARALLEL = 4
 
 const DEFAULT_I2V_SYSTEM_PROMPT = `You are writing a concise video generation prompt based on a reference image.
@@ -65,8 +65,8 @@ interface ModelInfo {
 }
 
 interface FanoutLimits {
-  max_variants: number
   max_parallel: number
+  max_variants?: number
 }
 
 interface SettingsResponse {
@@ -103,7 +103,10 @@ interface I2VGeneratePayload {
   image_url: string
   temperature: number
   max_tokens: number
+  num_prompts?: number
 }
+
+const DEFAULT_MAX_VARIANTS = 8
 
 async function generatePrompt(payload: I2VGeneratePayload) {
   const res = await fetch(GENERATE_ENDPOINT, {
@@ -119,32 +122,29 @@ function clampInt(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.trunc(value)))
 }
 
-function asImageInput(value: unknown): string {
-  if (typeof value === 'string') return value
-  if (Array.isArray(value)) {
-    const first = value.find((item): item is string => typeof item === 'string' && item.trim().length > 0)
-    if (first) return first
-  }
-  if (value && typeof value === 'object') {
-    const obj = value as Record<string, unknown>
-    const candidate = obj.image_url ?? obj.url ?? obj.path
-    if (typeof candidate === 'string') return candidate
-  }
-  return ''
+import { toDisplayUrls } from '@/lib/image-ref'
+
+function asImageInputs(value: unknown): string[] {
+  // The vision model backend accepts either a local /outputs path (which
+  // it reads from disk and embeds as a data URL) or a remote http URL.
+  // Prefer the local form so we don't depend on tmpfiles round-tripping.
+  return toDisplayUrls(value)
 }
 
 function I2VPromptWriterBlock({ blockId, inputs, setOutput, registerExecute, setStatusMessage }: BlockComponentProps) {
   const prefix = `block_${blockId}_`
   const [localSettings, setLocalSettings] = useSessionState<WriterSettings | null>(`${prefix}local_settings`, null)
-  const [variants, setVariants] = useSessionState<number>(`${prefix}variants`, 1)
   const [userPrompt, setUserPrompt] = useSessionState(`${prefix}user_prompt`, '')
+  const [numPrompts, setNumPrompts] = useSessionState<number>(`${prefix}num_prompts`, 1)
+  const [maxVariants, setMaxVariants] = useState<number>(DEFAULT_MAX_VARIANTS)
+  // -1 means "all upstream images"; 0..N-1 picks one
+  const [targetImageIndex, setTargetImageIndex] = useSessionState<number>(`${prefix}target_image_idx`, -1)
   const [output, setOutputText] = useSessionState(`${prefix}output`, '')
   const [saving, setSaving] = useState(false)
   const [systemPromptOpen, setSystemPromptOpen] = useState(false)
   const [models, setModels] = useState<ModelInfo[]>([])
   const [hasApiKey, setHasApiKey] = useState(false)
   const [fanoutLimits, setFanoutLimits] = useState<FanoutLimits>({
-    max_variants: DEFAULT_MAX_VARIANTS,
     max_parallel: DEFAULT_MAX_PARALLEL,
   })
   const { systemPrompts, userPrompts, addPrompt, deletePrompt } = usePromptLibrary()
@@ -152,8 +152,8 @@ function I2VPromptWriterBlock({ blockId, inputs, setOutput, registerExecute, set
   const [addDialogType, setAddDialogType] = useState<'system' | 'user'>('user')
   const [addDialogContent, setAddDialogContent] = useState('')
 
-  // Image comes from upstream (Upload Image block)
-  const inputImage = asImageInput(inputs?.image)
+  // Images come from upstream (Upload Image block) — may be one or many
+  const inputImages = asImageInputs(inputs?.image)
 
   useEffect(() => {
     let cancelled = false
@@ -162,12 +162,11 @@ function I2VPromptWriterBlock({ blockId, inputs, setOutput, registerExecute, set
         if (cancelled) return
         setHasApiKey(Boolean(res?.has_api_key))
 
-        const rawMaxVariants = Number(res?.fanout_limits?.max_variants ?? DEFAULT_MAX_VARIANTS)
         const rawMaxParallel = Number(res?.fanout_limits?.max_parallel ?? DEFAULT_MAX_PARALLEL)
-        const maxVariants = Math.max(1, Math.trunc(Number.isFinite(rawMaxVariants) ? rawMaxVariants : DEFAULT_MAX_VARIANTS))
         const maxParallel = Math.max(1, Math.trunc(Number.isFinite(rawMaxParallel) ? rawMaxParallel : DEFAULT_MAX_PARALLEL))
-        setFanoutLimits({ max_variants: maxVariants, max_parallel: maxParallel })
-        setVariants((prev) => clampInt(Number(prev), 1, maxVariants))
+        setFanoutLimits({ max_parallel: maxParallel })
+        const rawMaxVariants = Number(res?.fanout_limits?.max_variants ?? DEFAULT_MAX_VARIANTS)
+        setMaxVariants(Math.max(1, Math.trunc(Number.isFinite(rawMaxVariants) ? rawMaxVariants : DEFAULT_MAX_VARIANTS)))
 
         const server = res?.settings
         if (server && !localSettings) {
@@ -251,70 +250,70 @@ function I2VPromptWriterBlock({ blockId, inputs, setOutput, registerExecute, set
 
   useEffect(() => {
     registerExecute(async (freshInputs) => {
-      // Resolve image URL from upstream
-      const runImage = asImageInput(freshInputs?.image)
-      if (!runImage) throw new Error('Image URL is required')
+      const allImages = asImageInputs(freshInputs?.image)
+      if (allImages.length === 0) throw new Error('Image URL is required')
       if (!userPrompt.trim()) throw new Error('User prompt is required')
       if (!s.model) throw new Error('Select a writer model')
 
-      const maxVariants = Math.max(1, fanoutLimits.max_variants)
-      const requestedVariants = clampInt(Number(variants), 1, maxVariants)
-      const maxParallel = clampInt(Number(fanoutLimits.max_parallel), 1, maxVariants)
-      const concurrency = Math.min(requestedVariants, maxParallel)
+      // Narrow to the selected target if user picked one; otherwise use all.
+      const runImages = (targetImageIndex >= 0 && targetImageIndex < allImages.length)
+        ? [allImages[targetImageIndex]]
+        : allImages
+      const totalJobs = runImages.length
+      const maxParallel = clampInt(Number(fanoutLimits.max_parallel), 1, totalJobs)
 
       let settled = 0
       const setProgress = () => {
-        setStatusMessage(`Generating prompts ${Math.min(settled, requestedVariants)}/${requestedVariants}...`)
+        setStatusMessage(`Generating prompts ${Math.min(settled, totalJobs)}/${totalJobs}...`)
       }
       setProgress()
 
-      const makeVariantPrompt = (idx: number): string => {
-        if (requestedVariants === 1) return userPrompt
-        return `${userPrompt}\n\nVariant ${idx + 1}/${requestedVariants}: produce a distinct alternative prompt while keeping the same core intent.`
-      }
+      // Process all images in parallel with concurrency limit
+      const prompts: Array<{ idx: number; subIdx: number; text: string }> = []
+      const failures: Array<{ idx: number; error: string }> = []
+      const safeN = Math.max(1, Math.min(Number(numPrompts) || 1, maxVariants))
 
-      const workers = new Array(concurrency).fill(null).map(async (_unused, workerIdx) => {
-        const outputs: Array<{ idx: number; text: string }> = []
-        const errors: Array<{ idx: number; error: string }> = []
-        for (let idx = workerIdx; idx < requestedVariants; idx += concurrency) {
+      const workers = new Array(Math.min(maxParallel, totalJobs)).fill(null).map(async (_unused, workerIdx) => {
+        for (let idx = workerIdx; idx < totalJobs; idx += maxParallel) {
           try {
             const res = await generatePrompt({
               model: s.model,
               system_prompt: activeSystemPrompt,
-              user_prompt: makeVariantPrompt(idx),
-              image_url: runImage,
+              user_prompt: userPrompt,
+              image_url: runImages[idx],
               temperature: s.temperature,
               max_tokens: s.max_tokens,
+              num_prompts: safeN,
             })
             if (!res?.ok) throw new Error(res?.error ?? 'Generation failed')
-            const text = String(res.output_text || '').trim()
-            if (!text) throw new Error('Empty output from writer')
-            outputs.push({ idx, text })
+            const arr = Array.isArray(res.prompts)
+              ? (res.prompts as unknown[]).map((s) => String(s).trim()).filter(Boolean)
+              : null
+            if (arr) {
+              if (arr.length === 0) throw new Error('Empty prompts array from writer')
+              arr.forEach((text, sub) => prompts.push({ idx, subIdx: sub, text }))
+            } else {
+              const text = String(res.output_text || '').trim()
+              if (!text) throw new Error('Empty output from writer')
+              prompts.push({ idx, subIdx: 0, text })
+            }
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error)
-            errors.push({ idx, error: message || 'Generation failed' })
+            failures.push({ idx, error: message || 'Generation failed' })
           } finally {
             settled += 1
             setProgress()
           }
         }
-        return { outputs, errors }
       })
 
-      const results = await Promise.all(workers)
-      const prompts: Array<{ idx: number; text: string }> = []
-      const failures: Array<{ idx: number; error: string }> = []
-      for (const result of results) {
-        prompts.push(...result.outputs)
-        failures.push(...result.errors)
-      }
-
-      prompts.sort((a, b) => a.idx - b.idx)
+      await Promise.all(workers)
+      prompts.sort((a, b) => (a.idx - b.idx) || (a.subIdx - b.subIdx))
       failures.sort((a, b) => a.idx - b.idx)
 
       if (prompts.length === 0) {
         const detail = failures.map((f) => `#${f.idx + 1}: ${f.error}`).join('; ')
-        throw new Error(`All ${requestedVariants} prompt variants failed${detail ? ` (${detail})` : ''}`)
+        throw new Error(`All ${totalJobs} prompts failed${detail ? ` (${detail})` : ''}`)
       }
 
       if (prompts.length === 1) {
@@ -328,23 +327,21 @@ function I2VPromptWriterBlock({ blockId, inputs, setOutput, registerExecute, set
       }
 
       if (failures.length > 0) {
-        const msg = `${prompts.length}/${requestedVariants} done, ${failures.length} failed`
+        const detail = failures.map((f) => `image ${f.idx + 1}: ${f.error}`).join('; ')
+        const msg = `${prompts.length}/${totalJobs} done, ${failures.length} failed — ${detail}`
         setStatusMessage(msg)
         return { partialFailure: true }
       }
 
-      setStatusMessage(`Generated ${prompts.length}/${requestedVariants} prompts`)
+      setStatusMessage(`Generated ${prompts.length}/${totalJobs} prompts`)
       return undefined
     })
   }) // re-register on every render
 
-  const maxVariants = Math.max(1, fanoutLimits.max_variants)
-  const uiVariants = clampInt(Number(variants), 1, maxVariants)
-
   return (
     <div className="space-y-3">
       {!hasApiKey && (
-        <span className="text-xs text-yellow-500">OPENROUTER_API_KEY missing — configure it in your .env file</span>
+        <ProviderMissingCard provider="OpenRouter" credentialLabel="OpenRouter API key" />
       )}
 
       <div className="space-y-1.5">
@@ -378,6 +375,57 @@ function I2VPromptWriterBlock({ blockId, inputs, setOutput, registerExecute, set
         </div>
       </div>
 
+      <div className="space-y-1">
+        <Label className="text-xs">Target image</Label>
+        <Select
+          value={String(targetImageIndex)}
+          onValueChange={(v) => setTargetImageIndex(Number(v))}
+        >
+          <SelectTrigger className="w-full h-8 text-xs">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="-1" className="text-xs">
+              All upstream images{inputImages.length > 0 ? ` (${inputImages.length})` : ''}
+            </SelectItem>
+            {inputImages.map((_url, i) => (
+              // eslint-disable-next-line react/no-array-index-key -- images are positional, no stable id
+              <SelectItem key={i} value={String(i)} className="text-xs">
+                Image {i + 1}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+
+      <div className="space-y-1">
+        <div className="flex items-center justify-between">
+          <Label className="text-xs">Prompts per image (N)</Label>
+          <span className="text-[10px] text-muted-foreground">max {maxVariants}</span>
+        </div>
+        <Input
+          type="number"
+          min={1}
+          max={maxVariants}
+          step={1}
+          value={Math.max(1, Math.min(Number(numPrompts) || 1, maxVariants))}
+          onChange={(e) => setNumPrompts(clampInt(Number(e.target.value), 1, maxVariants))}
+          className="h-8 text-xs"
+        />
+        {(() => {
+          const n = Math.max(1, Math.min(Number(numPrompts) || 1, maxVariants))
+          const m = (targetImageIndex >= 0 && targetImageIndex < inputImages.length) ? 1 : inputImages.length
+          if (m === 0) {
+            return <p className="text-[10px] text-muted-foreground">Connect upstream images to begin.</p>
+          }
+          return (
+            <p className="text-[10px] text-muted-foreground">
+              {`Generating ${n} prompt${n === 1 ? '' : 's'} per image · ${m} image${m === 1 ? '' : 's'} · ${n * m} total`}
+            </p>
+          )
+        })()}
+      </div>
+
       <Collapsible open={systemPromptOpen} onOpenChange={setSystemPromptOpen}>
         <div className="flex items-center justify-between">
           <CollapsibleTrigger className="flex items-center gap-1 text-xs font-medium cursor-pointer hover:text-foreground/80">
@@ -385,7 +433,7 @@ function I2VPromptWriterBlock({ blockId, inputs, setOutput, registerExecute, set
             System Prompt
             {activeSystemPrompt && !systemPromptOpen && (
               <span className="text-[10px] text-muted-foreground font-normal ml-1 truncate max-w-[180px]">
-                — {activeSystemPrompt.slice(0, 40)}{activeSystemPrompt.length > 40 ? '...' : ''}
+                - {activeSystemPrompt.slice(0, 40)}{activeSystemPrompt.length > 40 ? '...' : ''}
               </span>
             )}
           </CollapsibleTrigger>
@@ -440,10 +488,11 @@ export const blockDef: BlockDef = {
   description: 'Generate a video prompt from an image using a vision LLM',
   size: 'lg',
   canStart: true,
+  suggestedUpstream: ['uploadImageToTmpfiles', 'datasetCreate'],
+  suggestedDownstream: ['datasetCreate', 'comfyGen'],
   starterPrereqs: ['uploadImageToTmpfiles'],
   inputs: [{ name: 'image', kind: PORT_IMAGE, required: true }],
   outputs: [{ name: 'prompt', kind: PORT_TEXT }],
-  configKeys: ['local_settings', 'variants', 'user_prompt', 'output'],
+  configKeys: ['local_settings', 'user_prompt', 'num_prompts', 'target_image_idx', 'output'],
   component: I2VPromptWriterBlock,
 }
-

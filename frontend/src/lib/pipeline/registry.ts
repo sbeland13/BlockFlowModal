@@ -12,6 +12,7 @@ export const PORT_VIDEO: PortKind = 'video'
 export const PORT_LORAS: PortKind = 'loras'
 export const PORT_IMAGE: PortKind = 'image'
 export const PORT_METADATA: PortKind = 'metadata'
+export const PORT_DATASET: PortKind = 'dataset'
 
 const PORT_KIND_ALIASES: Record<string, PortKind> = {
   [PORT_PROMPT]: PORT_TEXT,
@@ -28,6 +29,11 @@ export interface PortDef {
    *  Required inputs that can't be satisfied show a warning and block execution.
    *  Optional inputs lock the local field when provided, fall back to local state when absent. */
   required?: boolean
+  /** Hide this input from the block-card header source selector. The port still
+   *  exists for data routing — auto-resolution picks the most recent matching
+   *  upstream producer. Use for ports that are wired via an in-block control
+   *  (toggle/dropdown) rather than the header. */
+  hidden?: boolean
 }
 
 // ---- Block Component Interface ----
@@ -55,6 +61,11 @@ export interface BlockComponentProps {
   setOutputHint?: (activePortName: string) => void
   /** Inject custom action elements into the block card header (next to bypass/remove icons). */
   setHeaderActions?: (node: React.ReactNode) => void
+  /** Static graph lookup: does *any* upstream ancestor declare an output port
+   *  of the given kind? True even if the upstream hasn't run yet — this is
+   *  derived from wiring, not runtime data. Use for "an upstream WILL emit X"
+   *  signaling before the pipeline runs. */
+  hasUpstreamProducer?: (portKind: PortKind) => boolean
 }
 
 export interface BlockExecuteResult {
@@ -100,6 +111,13 @@ export interface NodeTypeDef {
   canStart: boolean
   inputs: PortDef[]
   outputs: PortDef[]
+  /** Block types that typically feed THIS block. Surfaced as "Suggested" in the
+   *  add-block picker when this block is the one being added — informational
+   *  only, not auto-inserted. Use slugs from `BlockDef.type`. */
+  suggestedUpstream?: string[]
+  /** Block types that typically come AFTER this block. Surfaced as "Suggested"
+   *  in the add-block picker when this block is the upstream. */
+  suggestedDownstream?: string[]
 }
 
 // ---- Block Definition (self-contained: metadata + component) ----
@@ -170,6 +188,10 @@ export function registerBlockDef(def: BlockDef) {
 
 export function getBlockDef(type: string): BlockDef | undefined {
   return BLOCK_DEFS[type]
+}
+
+export function listBlockDefs(): BlockDef[] {
+  return Object.values(BLOCK_DEFS)
 }
 
 export function getBlockComponent(type: string): ComponentType<BlockComponentProps> | undefined {

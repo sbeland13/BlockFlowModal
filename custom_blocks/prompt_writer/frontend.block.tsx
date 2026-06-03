@@ -18,6 +18,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
+import { ProviderMissingCard } from '@/components/pipeline/provider-missing-card'
 import { usePromptLibrary } from '@/lib/use-prompt-library'
 import { PromptPickerDropdown, AddPromptDialog } from '@/components/prompt-library-dialog'
 import {
@@ -64,6 +65,8 @@ Write one paragraph only.
 Plain text.
 `
 
+type ReasoningEffort = 'none' | 'low' | 'medium' | 'high'
+
 interface WriterSettings {
   mode: WriterMode
   system_prompt: string
@@ -72,6 +75,7 @@ interface WriterSettings {
   model: string
   temperature: number
   max_tokens: number
+  reasoning_effort: ReasoningEffort
 }
 
 interface ModelInfo {
@@ -118,6 +122,8 @@ interface WriterGeneratePayload {
   user_prompt: string
   temperature: number
   max_tokens: number
+  reasoning_effort?: ReasoningEffort
+  num_prompts?: number
 }
 
 async function generatePrompt(payload: WriterGeneratePayload) {
@@ -143,7 +149,8 @@ function settingsEqual(a: WriterSettings | null, b: WriterSettings): boolean {
     a.image_system_prompt === b.image_system_prompt &&
     a.model === b.model &&
     a.temperature === b.temperature &&
-    a.max_tokens === b.max_tokens
+    a.max_tokens === b.max_tokens &&
+    a.reasoning_effort === b.reasoning_effort
   )
 }
 
@@ -151,6 +158,7 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
   const prefix = `block_${blockId}_`
   const [localSettings, setLocalSettings] = useSessionState<WriterSettings | null>(`${prefix}local_settings`, null)
   const [variants, setVariants] = useSessionState<number>(`${prefix}variants`, 1)
+  const [numPrompts, setNumPrompts] = useSessionState<number>(`${prefix}num_prompts`, 1)
   const [userPrompt, setUserPrompt] = useSessionState(`${prefix}user_prompt`, '')
   const [extraUserPrompts, setExtraUserPrompts] = useSessionState<string[]>(`${prefix}extra_user_prompts`, [])
   const [output, setOutputText] = useSessionState(`${prefix}output`, '')
@@ -200,6 +208,7 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
             model: String(server.model || 'x-ai/grok-4.1-fast'),
             temperature: Number(server.temperature ?? 0.6),
             max_tokens: Number(server.max_tokens ?? 100000),
+            reasoning_effort: (server.reasoning_effort as ReasoningEffort) || 'medium',
           })
         }
       })
@@ -243,6 +252,7 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
     model: String(localSettings?.model || 'x-ai/grok-4.1-fast'),
     temperature: Number.isFinite(Number(localSettings?.temperature)) ? Number(localSettings?.temperature) : 0.6,
     max_tokens: Number.isFinite(Number(localSettings?.max_tokens)) ? Math.max(1, Number(localSettings?.max_tokens)) : 100000,
+    reasoning_effort: (localSettings?.reasoning_effort as ReasoningEffort) || 'medium',
   }
 
   const updateLocal = (patch: Partial<WriterSettings>) => {
@@ -256,6 +266,7 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
       model: String((patch as Partial<WriterSettings>).model ?? s.model ?? ''),
       temperature: Number.isFinite(Number((patch as Partial<WriterSettings>).temperature)) ? Number((patch as Partial<WriterSettings>).temperature) : s.temperature,
       max_tokens: Number.isFinite(Number((patch as Partial<WriterSettings>).max_tokens)) ? Math.max(1, Number((patch as Partial<WriterSettings>).max_tokens)) : s.max_tokens,
+      reasoning_effort: ((patch as Partial<WriterSettings>).reasoning_effort as ReasoningEffort) ?? s.reasoning_effort,
     }
     if (patch.mode && patch.mode !== s.mode) {
       next.system_prompt = patch.mode === 'image' ? next.image_system_prompt : next.video_system_prompt
@@ -292,35 +303,69 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
       // Collect all user prompts (main + extras)
       const allUserPrompts = [userPrompt, ...extraUserPrompts].filter((p) => p.trim())
       const total = allUserPrompts.length
+      const concurrency = Math.min(total, Math.max(1, fanoutLimits.max_parallel))
 
-      setStatusMessage(`Generating prompt 1/${total}...`)
-
-      const generatedPrompts: string[] = []
-      const failures: string[] = []
-
-      for (let i = 0; i < total; i++) {
-        setStatusMessage(`Generating prompt ${i + 1}/${total}...`)
-        try {
-          const res = await generatePrompt({
-            mode: s.mode,
-            model: s.model,
-            system_prompt: activeSystemPrompt,
-            user_prompt: allUserPrompts[i],
-            temperature: s.temperature,
-            max_tokens: s.max_tokens,
-          })
-          if (!res?.ok) throw new Error(res?.error ?? 'Generation failed')
-          const text = String(res.output_text || '').trim()
-          if (!text) throw new Error('Empty output from writer')
-          generatedPrompts.push(text)
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error)
-          failures.push(`#${i + 1}: ${message}`)
-        }
+      let settled = 0
+      const setProgress = () => {
+        setStatusMessage(`Generating prompts ${Math.min(settled, total)}/${total}...`)
       }
+      setProgress()
+
+      const outputs: Array<{ idx: number; text: string }> = []
+      const failures: Array<{ idx: number; error: string }> = []
+
+      const safeN = Math.max(1, Math.min(Number(numPrompts) || 1, fanoutLimits.max_variants))
+      // Per-call N — only the first (main) user prompt gets N; extras stay at 1 each.
+      const perCallN = (idx: number) => (idx === 0 ? safeN : 1)
+      const expandedOutputs: Array<{ idx: number; subIdx: number; text: string }> = []
+
+      const workers = new Array(concurrency).fill(null).map(async (_unused, workerIdx) => {
+        for (let idx = workerIdx; idx < total; idx += concurrency) {
+          try {
+            const res = await generatePrompt({
+              mode: s.mode,
+              model: s.model,
+              system_prompt: activeSystemPrompt,
+              user_prompt: allUserPrompts[idx],
+              temperature: s.temperature,
+              max_tokens: s.max_tokens,
+              reasoning_effort: s.reasoning_effort,
+              num_prompts: perCallN(idx),
+            })
+            if (!res?.ok) throw new Error(res?.error ?? 'Generation failed')
+            // N>1 response uses `prompts: string[]`; N==1 uses `output_text`.
+            const arr = Array.isArray(res.prompts)
+              ? (res.prompts as unknown[]).map((s) => String(s).trim()).filter(Boolean)
+              : null
+            const single = arr ? null : String(res.output_text || '').trim()
+            if (arr) {
+              if (arr.length === 0) throw new Error('Empty prompts array from writer')
+              arr.forEach((text, sub) => expandedOutputs.push({ idx, subIdx: sub, text }))
+              outputs.push({ idx, text: arr[0] })
+            } else {
+              if (!single) throw new Error('Empty output from writer')
+              expandedOutputs.push({ idx, subIdx: 0, text: single })
+              outputs.push({ idx, text: single })
+            }
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            failures.push({ idx, error: message })
+          } finally {
+            settled += 1
+            setProgress()
+          }
+        }
+      })
+
+      await Promise.all(workers)
+      expandedOutputs.sort((a, b) => (a.idx - b.idx) || (a.subIdx - b.subIdx))
+      failures.sort((a, b) => a.idx - b.idx)
+
+      const generatedPrompts = expandedOutputs.map((o) => o.text)
 
       if (generatedPrompts.length === 0) {
-        throw new Error(`All ${total} prompts failed: ${failures.join('; ')}`)
+        const detail = failures.map((f) => `#${f.idx + 1}: ${f.error}`).join('; ')
+        throw new Error(`All ${total} prompts failed: ${detail}`)
       }
 
       if (generatedPrompts.length === 1) {
@@ -347,7 +392,7 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
   return (
     <div className="space-y-3">
       {!hasApiKey && (
-        <span className="text-xs text-yellow-500">OPENROUTER_API_KEY missing — configure it in your .env file</span>
+        <ProviderMissingCard provider="OpenRouter" credentialLabel="OpenRouter API key" />
       )}
 
       <div className="space-y-1.5">
@@ -381,6 +426,40 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
         </div>
       </div>
 
+      <div className="space-y-1">
+        <div className="flex items-center justify-between">
+          <Label className="text-xs">Prompts (N)</Label>
+          <span className="text-[10px] text-muted-foreground">max {fanoutLimits.max_variants}</span>
+        </div>
+        <Input
+          type="number"
+          min={1}
+          max={fanoutLimits.max_variants}
+          step={1}
+          value={Math.max(1, Math.min(Number(numPrompts) || 1, fanoutLimits.max_variants))}
+          onChange={(e) => setNumPrompts(clampInt(Number(e.target.value), 1, fanoutLimits.max_variants))}
+          className="h-8 text-xs"
+        />
+        <p className="text-[10px] text-muted-foreground">
+          Generate N distinct prompts from one query (JSON structured output). Extras stay at 1 each.
+        </p>
+      </div>
+
+      <div className="space-y-1">
+        <Label className="text-xs">Reasoning Effort</Label>
+        <Select value={s.reasoning_effort} onValueChange={(v) => updateLocal({ reasoning_effort: v as ReasoningEffort })}>
+          <SelectTrigger className="w-full h-8 text-xs">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="none" className="text-xs">None</SelectItem>
+            <SelectItem value="low" className="text-xs">Low</SelectItem>
+            <SelectItem value="medium" className="text-xs">Medium</SelectItem>
+            <SelectItem value="high" className="text-xs">High</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+
       <Collapsible open={systemPromptOpen} onOpenChange={setSystemPromptOpen}>
         <div className="flex items-center justify-between">
           <CollapsibleTrigger className="flex items-center gap-1 text-xs font-medium cursor-pointer hover:text-foreground/80">
@@ -388,7 +467,7 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
             System Prompt
             {activeSystemPrompt && !systemPromptOpen && (
               <span className="text-[10px] text-muted-foreground font-normal ml-1 truncate max-w-[180px]">
-                — {activeSystemPrompt.slice(0, 40)}{activeSystemPrompt.length > 40 ? '...' : ''}
+                - {activeSystemPrompt.slice(0, 40)}{activeSystemPrompt.length > 40 ? '...' : ''}
               </span>
             )}
           </CollapsibleTrigger>
@@ -447,6 +526,7 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
               <div className="max-h-[200px] overflow-y-auto space-y-0.5 rounded border border-border/50 p-1.5">
                 {extraUserPrompts.map((extra, idx) => (
                   editingPromptIdx === idx ? (
+                    // eslint-disable-next-line react/no-array-index-key -- extras are positional, no stable id
                     <div key={idx} className="space-y-1">
                       <div className="flex items-center justify-between">
                         <span className="text-[10px] text-muted-foreground">Prompt {idx + 2}</span>
@@ -456,7 +536,7 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
                               className="text-[10px] text-muted-foreground hover:text-foreground">Save</button>
                           )}
                           <PromptPickerDropdown prompts={userPrompts} onSelect={(content) => setExtraUserPrompts((prev) => { const arr = [...prev]; arr[idx] = content; return arr })} onDelete={deletePrompt} />
-                          <button type="button" className="text-[10px] text-blue-400" onClick={() => setEditingPromptIdx(null)}>Done</button>
+                          <button type="button" className="text-[10px] text-blue-400" onClick={() => setEditingPromptIdx(null)}>Finish editing</button>
                         </div>
                       </div>
                       <Textarea
@@ -467,6 +547,7 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
                       />
                     </div>
                   ) : (
+                    // eslint-disable-next-line react/no-array-index-key -- extras are positional, no stable id
                     <div key={idx} className="flex items-center gap-1.5 text-[10px] group">
                       <span className="text-muted-foreground/50 w-4 text-right shrink-0">{idx + 2}</span>
                       <span
@@ -500,7 +581,7 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
             className="flex items-center gap-1 text-[10px] text-amber-400 hover:text-amber-300"
             onClick={() => setIdeaGenOpen(!ideaGenOpen)}
           >
-            <svg className="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
+            <svg className="size-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
             Generate ideas
           </button>
         </div>
@@ -539,7 +620,7 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
                     const res = await fetch(GENERATE_IDEAS_ENDPOINT, {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ model: s.model, description: ideaDescription, count: ideaCount, temperature: s.temperature }),
+                      body: JSON.stringify({ model: s.model, description: ideaDescription, count: ideaCount, temperature: s.temperature, reasoning_effort: s.reasoning_effort }),
                     })
                     const data = await res.json()
                     if (data.ok && Array.isArray(data.ideas)) {
@@ -587,9 +668,9 @@ export const blockDef: BlockDef = {
   description: 'Generate an image or video prompt using an LLM',
   size: 'lg',
   canStart: true,
+  suggestedDownstream: ['datasetCreate', 'comfyGen'],
   inputs: [],
   outputs: [{ name: 'prompt', kind: PORT_TEXT }],
-  configKeys: ['local_settings', 'variants', 'user_prompt', 'extra_user_prompts', 'output'],
+  configKeys: ['local_settings', 'variants', 'num_prompts', 'user_prompt', 'extra_user_prompts', 'output'],
   component: PromptWriterBlock,
 }
-

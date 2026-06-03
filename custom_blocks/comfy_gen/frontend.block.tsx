@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -21,7 +22,18 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { useSessionState } from '@/lib/use-session-state'
+import { pickFiles } from '@/lib/file-picker'
+import { pollJobUntilTerminal, type JobLike } from '@/lib/comfy-poll'
 import type { Job } from '@/lib/types'
+import {
+  getEndpoint,
+  getInstalledPreset,
+  listInstalledPresets,
+  type InstalledPresetSummary,
+  type WorkflowSetting,
+} from '@/lib/settings/client'
+import { PresetRecommendationsTooltip } from '@/components/pipeline/preset-recommendations-tooltip'
+import { SourceModeControl } from '@/components/pipeline/source-mode-control'
 import {
   Select,
   SelectContent,
@@ -47,6 +59,13 @@ import {
 } from '@/lib/comfygen-overrides'
 import { usePipeline } from '@/lib/pipeline/pipeline-context'
 import { findBlockById, findBlockInTree } from '@/lib/pipeline/tree-utils'
+import {
+  collectAutoDetectedKeys,
+  extractWorkflowSettingDefaults,
+  filterVisibleSettings,
+  mergeSettingsOverrides,
+} from '@/lib/workflow-settings'
+import { dropHidden, hiddenSetFrom } from '@/lib/hide-nodes'
 
 const ENDPOINT_KEY = 'comfygen_endpoint_id'
 const RUN_ENDPOINT = '/api/blocks/comfy_gen/run'
@@ -145,6 +164,7 @@ interface LoraNodeInfo {
   lora_name: string
   strength_model?: number
   strength_clip?: number
+  chain_id?: number
 }
 
 interface LoraOverride {
@@ -152,6 +172,38 @@ interface LoraOverride {
   strength_model: string
   strength_clip: string
   enabled: boolean
+}
+
+interface AddedLora {
+  id: string
+  chain_anchor: string
+  class_type: 'LoraLoader' | 'LoraLoaderModelOnly'
+  lora_name: string
+  strength_model: string
+  strength_clip: string
+}
+
+const CHAIN_COLORS = [
+  { badge: 'bg-emerald-600/30 text-emerald-200 border-emerald-500/40', border: 'border-l-emerald-500/60' },
+  { badge: 'bg-violet-600/30 text-violet-200 border-violet-500/40', border: 'border-l-violet-500/60' },
+  { badge: 'bg-amber-600/30 text-amber-200 border-amber-500/40', border: 'border-l-amber-500/60' },
+  { badge: 'bg-rose-600/30 text-rose-200 border-rose-500/40', border: 'border-l-rose-500/60' },
+  { badge: 'bg-sky-600/30 text-sky-200 border-sky-500/40', border: 'border-l-sky-500/60' },
+] as const
+
+function serializeAddedLoras(items: AddedLora[]): Array<Record<string, unknown>> {
+  return items.map((a) => {
+    const out: Record<string, unknown> = {
+      chain_anchor: a.chain_anchor,
+      class_type: a.class_type,
+      lora_name: a.lora_name,
+      strength_model: parseFloat(a.strength_model) || 1,
+    }
+    if (a.class_type === 'LoraLoader') {
+      out.strength_clip = parseFloat(a.strength_clip) || 1
+    }
+    return out
+  })
 }
 
 interface MissingModel {
@@ -223,7 +275,7 @@ function AutoNumericInput({
     <div className="space-y-1">
       <div className="flex items-center gap-1">
         <Input value={value} onChange={(e) => onChange(e.target.value)} {...inputProps} className={`${inputProps.className || ''} flex-1`} />
-        <Button type="button" variant="ghost" size="icon" className="h-7 w-7 shrink-0 text-amber-400 hover:text-amber-300 text-sm font-bold" onClick={addValue}>+</Button>
+        <Button type="button" variant="ghost" size="icon" className="size-7 shrink-0 text-amber-400 hover:text-amber-300 text-sm font-bold" onClick={addValue}>+</Button>
       </div>
       {multiValues.length > 0 && (
         <div className="flex flex-wrap gap-1">
@@ -277,16 +329,16 @@ function AutoSelectMulti({
   }
   return (
     <div className="space-y-1">
-      <DropdownMenu>
+      <DropdownMenu modal={false}>
         <DropdownMenuTrigger asChild>
           <Button variant="outline" size="sm" className={`${triggerClassName || 'h-7 text-xs'} w-full justify-between font-normal`}>
             <span className="truncate">{selectedValues.length > 0 ? `${selectedValues.length} selected` : (placeholder || 'Select...')}</span>
-            <svg className="w-3 h-3 ml-1 shrink-0 opacity-50" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="m6 9 6 6 6-6"/></svg>
+            <svg className="size-3 ml-1 shrink-0 opacity-50" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="m6 9 6 6 6-6"/></svg>
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent className="max-h-[200px] overflow-y-auto">
+        <DropdownMenuContent className="max-h-[200px] overflow-y-auto" onCloseAutoFocus={(e) => e.preventDefault()}>
           {options.map((opt) => (
-            <DropdownMenuCheckboxItem key={opt} checked={selectedValues.includes(opt)} onCheckedChange={() => toggle(opt)} className="text-xs">
+            <DropdownMenuCheckboxItem key={opt} checked={selectedValues.includes(opt)} onCheckedChange={() => toggle(opt)} onSelect={(e) => e.preventDefault()} className="text-xs">
               <span className="truncate">{opt}</span>
             </DropdownMenuCheckboxItem>
           ))}
@@ -295,8 +347,8 @@ function AutoSelectMulti({
       {selectedValues.length > 0 && (
         <div className="flex flex-wrap gap-1">
           {selectedValues.map((v) => (
-            <Badge key={v} variant="secondary" className="text-[10px] px-1.5 py-0 gap-0.5 cursor-pointer hover:bg-destructive/20 max-w-[140px]" onClick={() => toggle(v)}>
-              <span className="truncate">{v}</span> <span className="text-muted-foreground/60 shrink-0">x</span>
+            <Badge key={v} variant="secondary" className="text-[10px] px-1.5 py-0 gap-0.5 cursor-pointer hover:bg-destructive/20" onClick={() => toggle(v)}>
+              <span className="break-all">{v}</span> <span className="text-muted-foreground/60 shrink-0">x</span>
             </Badge>
           ))}
         </div>
@@ -419,17 +471,43 @@ function snap4n1(v: number): number {
   return Math.max(1, Math.round((v - 1) / 4) * 4 + 1)
 }
 
-function toMediaUrl(value: unknown): string {
+import { toDisplayUrl as toImageDisplayUrl, toDisplayUrls } from '@/lib/image-ref'
+import { toDisplayUrl as toVideoDisplayUrl } from '@/lib/video-ref'
+
+function toMediaUrl(value: unknown, kind: 'image' | 'video'): string {
+  // ComfyGen backend resolves /outputs/... → local disk path and uploads
+  // bytes to ComfyUI on RunPod. Prefer the local form. Plain strings are
+  // also accepted (video URLs / legacy producers).
   if (typeof value === 'string') return value.trim()
-  if (Array.isArray(value)) {
-    const first = value.find((v): v is string => typeof v === 'string' && v.trim() !== '')
+  if (Array.isArray(value) && value.every((v) => typeof v === 'string')) {
+    const first = (value as string[]).find((v) => v.trim() !== '')
     return first?.trim() || ''
   }
-  return ''
+  return (kind === 'video' ? toVideoDisplayUrl(value) : toImageDisplayUrl(value)) || ''
 }
 
 function makePendingOutput(kind: 'image' | 'video') {
   return { __pendingOutput: true, kind }
+}
+
+function parsePresetSelection(selection: string): { presetId: string; workflowIdx: number } {
+  const sepIdx = selection.lastIndexOf('::')
+  if (sepIdx < 0) return { presetId: selection, workflowIdx: 0 }
+  return {
+    presetId: selection.slice(0, sepIdx),
+    workflowIdx: parseInt(selection.slice(sepIdx + 2), 10) || 0,
+  }
+}
+
+function isPresetSummaryNewer(summaryUpdatedAt: string | undefined, appliedUpdatedAt: string): boolean {
+  if (!summaryUpdatedAt) return false
+  if (!appliedUpdatedAt) return true
+  const summaryMs = Date.parse(summaryUpdatedAt)
+  const appliedMs = Date.parse(appliedUpdatedAt)
+  if (Number.isFinite(summaryMs) && Number.isFinite(appliedMs)) {
+    return summaryMs > appliedMs + 1000
+  }
+  return summaryUpdatedAt !== appliedUpdatedAt
 }
 
 function ComfyGenBlock({
@@ -444,19 +522,96 @@ function ComfyGenBlock({
 }: BlockComponentProps) {
   const { pipeline, addBlock, resetRuntimeFromBlock } = usePipeline()
 
-  const [endpointId, setEndpointIdRaw] = useState(() => {
+  // Endpoint ID resolution (sgs-ui-wisp-las.1 follow-up):
+  //   1. localStorage override (user typed something into the field) wins
+  //   2. Otherwise, fall back to the ComfyGen endpoint configured in Settings
+  //      via the wizard (Set up / Attach existing)
+  //   3. Otherwise, empty → block prompts the user to configure something
+  // `endpointId` (used by all the API calls below) is the resolved EFFECTIVE
+  // value. `endpointIdOverride` is what the input field binds to + persists
+  // to localStorage on edit.
+  const [endpointIdOverride, setEndpointIdOverride] = useState(() => {
     if (typeof window === 'undefined') return ''
     return localStorage.getItem(ENDPOINT_KEY) || ''
   })
+  const [settingsEndpointId, setSettingsEndpointId] = useState<string | null>(null)
+  const [settingsEndpointLoaded, setSettingsEndpointLoaded] = useState(false)
+
+  useEffect(() => {
+    getEndpoint('comfygen')
+      .then((ep) => setSettingsEndpointId(ep?.endpoint_id ?? null))
+      .catch(() => setSettingsEndpointId(null))
+      .finally(() => setSettingsEndpointLoaded(true))
+  }, [])
+
+  const endpointId = endpointIdOverride.trim() || settingsEndpointId || ''
+  const endpointMissing = settingsEndpointLoaded && !endpointId
+
   const persistEndpoint = useCallback((v: string) => {
-    setEndpointIdRaw(v)
+    setEndpointIdOverride(v)
     localStorage.setItem(ENDPOINT_KEY, v)
   }, [])
+
+  const openComfyGenSetup = useCallback(() => {
+    window.dispatchEvent(new CustomEvent('blockflow:open-comfygen-wizard'))
+  }, [])
+
+  // sgs-ui-chf: Advanced mode (workspace-wide via localStorage). When OFF
+  // (default): preset dropdown is the only loader; Load JSON / From PNG /
+  // Auto button / endpoint editor are hidden. Toggled via the gear icon.
+  //
+  // Same-tab sync across multiple mounted ComfyGen blocks: a custom event
+  // ('comfy-gen:advanced-mode-changed'). The native 'storage' event only
+  // fires across tabs, never on the tab that wrote the value.
+  const [advancedMode, setAdvancedMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false
+    return localStorage.getItem('comfy_gen_advanced_mode') === '1'
+  })
+  const toggleAdvancedMode = useCallback(() => {
+    const next = localStorage.getItem('comfy_gen_advanced_mode') !== '1'
+    localStorage.setItem('comfy_gen_advanced_mode', next ? '1' : '0')
+    setAdvancedMode(next)
+    window.dispatchEvent(new CustomEvent('comfy-gen:advanced-mode-changed', { detail: { value: next } }))
+  }, [])
+  useEffect(() => {
+    const onCustom = (e: Event) => {
+      const ce = e as CustomEvent<{ value: boolean }>
+      setAdvancedMode(Boolean(ce.detail?.value))
+    }
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'comfy_gen_advanced_mode') setAdvancedMode(e.newValue === '1')
+    }
+    window.addEventListener('comfy-gen:advanced-mode-changed', onCustom)
+    window.addEventListener('storage', onStorage)
+    return () => {
+      window.removeEventListener('comfy-gen:advanced-mode-changed', onCustom)
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [])
+
+  // Endpoint chip — display mode vs inline-edit mode (only relevant in
+  // advanced mode; chip is hidden entirely in default mode).
+  const [endpointEditing, setEndpointEditing] = useState(false)
 
   const [workflowJson, setWorkflowJson] = useSessionState(`block_${blockId}_workflow`, '')
   const [loadNodes, setLoadNodes] = useSessionState<LoadNode[]>(`block_${blockId}_load_nodes`, [])
   const [nodeMappings, setNodeMappings] = useSessionState<NodeMapping[]>(`block_${blockId}_mappings`, [])
   const [workflowName, setWorkflowName] = useSessionState(`block_${blockId}_workflow_name`, '')
+  // Stage C+ — preset dropdown (sgs-ui-wisp-las.3). Lets the user load a
+  // workflow + tracked-models bundle from the local Settings.
+  const [installedPresets, setInstalledPresets] = useState<InstalledPresetSummary[]>([])
+  const [selectedPresetId, setSelectedPresetId] = useSessionState(`block_${blockId}_selected_preset`, '')
+  const [appliedPresetUpdatedAt, setAppliedPresetUpdatedAt] = useSessionState(`block_${blockId}_preset_applied_updated_at`, '')
+  // sgs-ui-fmy: snapshot of the applied preset's recommendations so the
+  // tooltip survives re-mounts. {global, workflow} arrays; empty when the
+  // current workflow wasn't loaded from a preset or the preset shipped
+  // without any recommendations.
+  const [presetRecommendations, setPresetRecommendations] = useSessionState<{
+    global: string[]
+    workflow: string[]
+  }>(`block_${blockId}_preset_recommendations`, { global: [], workflow: [] })
+  const [presetApplying, setPresetApplying] = useState(false)
+  const [presetApplyError, setPresetApplyError] = useState('')
   const [ksamplers, setKsamplers] = useSessionState<KSamplerInfo[]>(`block_${blockId}_ksamplers`, [])
   const [ksamplerOverrides, setKsamplerOverrides] = useSessionState<Record<string, KSamplerOverride>>(`block_${blockId}_ksampler_overrides`, {})
   const [textOverrides, setTextOverrides] = useSessionState<TextOverrideInfo[]>(`block_${blockId}_text_overrides`, [])
@@ -469,6 +624,18 @@ function ComfyGenBlock({
   const [refVideoOverrides, setRefVideoOverrides] = useSessionState<Record<string, string>>(`block_${blockId}_ref_video_overrides`, {})
   const [loraNodes, setLoraNodes] = useSessionState<LoraNodeInfo[]>(`block_${blockId}_lora_nodes`, [])
   const [loraOverrides, setLoraOverrides] = useSessionState<Record<string, LoraOverride>>(`block_${blockId}_lora_overrides`, {})
+  const [addedLoras, setAddedLoras] = useSessionState<AddedLora[]>(`block_${blockId}_added_loras`, [])
+  // sgs-ui-gb4: preset.workflows[].settings — author-declared knobs surfaced
+  // as a flat 'Workflow Settings' panel. The declarations stay in session
+  // state so re-mounts don't need to refetch the preset detail; the override
+  // values are scoped per (preset+workflow) so switching workflow within the
+  // same preset shows fresh defaults while remembering prior edits on
+  // workflow switch-back.
+  const [workflowSettings, setWorkflowSettings] = useSessionState<WorkflowSetting[]>(`block_${blockId}_workflow_settings`, [])
+  // sgs-ui-2hf: preset's hidden_nodes — applied by parseWorkflow and the
+  // mount-time re-parse to drop suppressed nodes from all 7 detection arrays.
+  const [hiddenNodes, setHiddenNodes] = useSessionState<string[]>(`block_${blockId}_hidden_nodes`, [])
+  const [workflowSettingsOverridesByScope, setWorkflowSettingsOverridesByScope] = useSessionState<Record<string, Record<string, string>>>(`block_${blockId}_workflow_settings_overrides`, {})
   const [availableLoras, setAvailableLoras] = useState<string[]>([])
   const [availableSamplers, setAvailableSamplers] = useState<string[]>([])
   const [availableSchedulers, setAvailableSchedulers] = useState<string[]>([])
@@ -481,6 +648,7 @@ function ComfyGenBlock({
   const [progress, setProgress] = useState<ProgressInfo | null>(null)
   const [workflowError, setWorkflowError] = useState('')
   const [cliMissing, setCliMissing] = useState<string | null>(null)
+  const [cliHealth, setCliHealth] = useState<{ mode: string; path?: string } | null>(null)
   const [missingModels, setMissingModels] = useState<MissingModel[] | null>(null)
   const [downloadRunning, setDownloadRunning] = useState(false)
   const [downloadStatus, setDownloadStatus] = useState('')
@@ -499,6 +667,22 @@ function ComfyGenBlock({
 
   // Track which text fields use upstream text (keyed by "nodeId.inputName")
   const [textUpstreamFlags, setTextUpstreamFlags] = useSessionState<Record<string, boolean>>(`block_${blockId}_text_upstream`, {})
+
+  const selectedPresetRootId = useMemo(
+    () => selectedPresetId ? parsePresetSelection(selectedPresetId).presetId : '',
+    [selectedPresetId],
+  )
+  const selectedInstalledPreset = useMemo(
+    () => installedPresets.find((p) => p.preset_id === selectedPresetRootId),
+    [installedPresets, selectedPresetRootId],
+  )
+  const presetNeedsReload = Boolean(
+    selectedPresetId
+      && selectedInstalledPreset
+      && isPresetSummaryNewer(selectedInstalledPreset.updated_at, appliedPresetUpdatedAt),
+  )
+  const hasImageInputMappings = nodeMappings.some((m) => m.portKind === 'image')
+  const hasVideoInputMappings = nodeMappings.some((m) => m.portKind === 'video')
 
   const automationAxes = useMemo(() => {
     if (!automateEnabled) return []
@@ -523,15 +707,32 @@ function ComfyGenBlock({
       setOutputHint?.(outputType)
     }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
-  const workflowFileRef = useRef<HTMLInputElement | null>(null)
-  const pngFileRef = useRef<HTMLInputElement | null>(null)
+  const openWorkflowJson = async () => {
+    const files = await pickFiles({ slug: 'comfy_gen:workflow', accept: '.json,application/json', description: 'Workflow JSON' })
+    if (files?.[0]) handleWorkflowFile(files[0])
+  }
+  const openWorkflowPng = async () => {
+    const files = await pickFiles({ slug: 'comfy_gen:reference_png', accept: 'image/png', description: 'PNG with embedded workflow' })
+    if (files?.[0]) handlePngFile(files[0])
+  }
 
   // Load cached data and check CLI on mount
   useEffect(() => {
     fetch('/api/blocks/comfy_gen/health')
       .then((r) => r.json())
-      .then((d) => { if (!d.ok) setCliMissing(d.error || 'comfy-gen CLI not available') })
-      .catch(() => setCliMissing('Could not reach backend'))
+      .then((d) => {
+        if (!d.ok) {
+          setCliMissing(d.error || 'comfy-gen CLI not available')
+          setCliHealth(null)
+          return
+        }
+        setCliMissing(null)
+        if (d.mode) setCliHealth({ mode: d.mode, path: d.path })
+      })
+      .catch(() => {
+        setCliMissing('Could not reach backend')
+        setCliHealth(null)
+      })
     fetch(CACHE_ENDPOINT)
       .then((r) => r.json())
       .then((d) => { if (d.ok) applyCacheData(d) })
@@ -641,16 +842,19 @@ function ComfyGenBlock({
         : 'Auto'
     setHeaderActions?.(
       <>
-        <Button
-          variant={automateEnabled ? 'default' : 'ghost'}
-          size="sm"
-          className={`h-5 px-1.5 text-[10px] gap-1 ${automateEnabled ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30 hover:bg-amber-500/30' : 'text-muted-foreground hover:text-foreground'}`}
-          onClick={() => setAutomateEnabled(!automateEnabled)}
-          disabled={batchRunning}
-        >
-          <svg className={`w-3 h-3 ${batchRunning ? 'animate-spin' : ''}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
-          {autoLabel}
-        </Button>
+        {/* sgs-ui-chf: Auto (parameter sweep) is advanced-mode only. */}
+        {advancedMode && (
+          <Button
+            variant={automateEnabled ? 'default' : 'ghost'}
+            size="sm"
+            className={`h-5 px-1.5 text-[10px] gap-1 ${automateEnabled ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30 hover:bg-amber-500/30' : 'text-muted-foreground hover:text-foreground'}`}
+            onClick={() => setAutomateEnabled(!automateEnabled)}
+            disabled={batchRunning}
+          >
+            <svg className={`w-3 h-3 ${batchRunning ? 'animate-spin' : ''}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
+            {autoLabel}
+          </Button>
+        )}
         <Button
           variant="ghost"
           size="sm"
@@ -661,9 +865,20 @@ function ComfyGenBlock({
           <svg className={`w-3 h-3 ${cacheRefreshing ? 'animate-spin' : ''}`} xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
           {cacheRefreshing ? (cacheStatus || 'Syncing…') : 'Sync'}
         </Button>
+        {/* sgs-ui-chf: Advanced toggle (workspace-wide). Pressed state shows
+            Endpoint chip, Load JSON / From PNG, Auto. */}
+        <Button
+          variant={advancedMode ? 'default' : 'ghost'}
+          size="sm"
+          className={`h-5 px-1.5 text-[10px] gap-1 ${advancedMode ? 'bg-blue-500/20 text-blue-400 border border-blue-500/30 hover:bg-blue-500/30' : 'text-muted-foreground hover:text-foreground'}`}
+          onClick={toggleAdvancedMode}
+          title={advancedMode ? 'Advanced mode on — click to hide power-user controls' : 'Show advanced controls (endpoint override, Load JSON / From PNG, parameter sweep)'}
+        >
+          <svg className="size-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </Button>
       </>
     )
-  }, [setHeaderActions, refreshCache, cacheRefreshing, cacheStatus, automateEnabled, combinationCount, setAutomateEnabled, batchRunning, batchDone, batchState])
+  }, [setHeaderActions, refreshCache, cacheRefreshing, cacheStatus, automateEnabled, combinationCount, setAutomateEnabled, batchRunning, batchDone, batchState, advancedMode, toggleAdvancedMode])
 
   // Prompt binding for upstream text override
   // Filter to only show blocks that output a port named "prompt" (not generic text like URLs)
@@ -691,8 +906,12 @@ function ComfyGenBlock({
     return location?.index ?? pipeline.blocks.length
   }, [pipeline.blocks, blockId])
 
-  // Add required upstream blocks for detected load nodes
-  const addUpstreamBlocks = useCallback((nodes: LoadNode[]) => {
+  // Add required upstream blocks for detected load nodes. Returns the
+  // number of blocks inserted — the caller needs this to compute the right
+  // index for any downstream block added in the same render pass, since
+  // React batches updatePipeline so `pipeline.blocks` (closure) is stale
+  // until the next render.
+  const addUpstreamBlocks = useCallback((nodes: LoadNode[]): number => {
     const myIndex = getMyIndex()
     const upstreamTypes = new Set(
       pipeline.blocks.slice(0, myIndex).map((b) => b.type)
@@ -710,10 +929,50 @@ function ComfyGenBlock({
       addBlock('videoLoader', myIndex + insertOffset)
       insertOffset++
     }
+    return insertOffset
+  }, [getMyIndex, pipeline.blocks, addBlock])
+
+  // sgs-ui-m6c: mirror of addUpstreamBlocks, downstream side. When a workflow
+  // emits an image / video, drop the matching viewer immediately after this
+  // block unless one already exists downstream — saves the user a manual
+  // "add Video Viewer" step every time they swap presets.
+  //
+  // `upstreamInsertCount` adjusts for blocks just inserted before this
+  // ComfyGen in the same render pass. getMyIndex() reads pipeline.blocks
+  // from a stale closure (updatePipeline batches), so without this offset
+  // we'd insert the viewer at the OLD myIndex+1 — i.e. between the upstream
+  // upload and the ComfyGen, not after the ComfyGen.
+  const addDownstreamViewer = useCallback((
+    outputKind: 'image' | 'video',
+    upstreamInsertCount: number = 0,
+  ) => {
+    // Dedupe against the stale pipeline.blocks layout, where the ComfyGen
+    // still sits at its pre-upstream-insert position. Slicing at
+    // (myIndex + upstreamInsertCount + 1) here would skip past existing
+    // downstream blocks in the stale array and spawn a duplicate viewer.
+    const staleMyIndex = getMyIndex()
+    const viewerType = outputKind === 'video' ? 'videoViewer' : 'imageViewer'
+    const downstreamTypes = new Set(
+      pipeline.blocks.slice(staleMyIndex + 1).map((b) => b.type)
+    )
+    if (downstreamTypes.has(viewerType)) return
+
+    // Insert at the post-upstream position so the viewer lands AFTER the
+    // ComfyGen once the queued updatePipeline calls flush.
+    addBlock(viewerType, staleMyIndex + upstreamInsertCount + 1)
   }, [getMyIndex, pipeline.blocks, addBlock])
 
   // Parse workflow to detect LoadImage/LoadVideo nodes, KSamplers, empty prompts
-  const parseWorkflow = useCallback(async (json: string): Promise<'image' | 'video' | 'unknown' | ''> => {
+  // sgs-ui-2hf: optional `opts.hiddenNodes` from the active preset's
+  // workflows[].hidden_nodes — detection arrays for those node IDs are
+  // dropped at the source so downstream consumers (panels, axes,
+  // seed-randomization, /run override collection) never see them.
+  const parseWorkflow = useCallback(async (json: string, opts?: { hiddenNodes?: string[]; preserveOverrides?: boolean }): Promise<'image' | 'video' | 'unknown' | ''> => {
+    // preserveOverrides (Reload of the SAME preset): keep the user's current
+    // value for any node that still exists, only filling in the preset default
+    // for brand-new nodes. Switching presets / first apply passes false so the
+    // incoming preset's values win.
+    const preserve = opts?.preserveOverrides ?? false
     try {
       const workflow = JSON.parse(json)
       const res = await fetch(PARSE_ENDPOINT, {
@@ -728,7 +987,8 @@ function ComfyGenBlock({
       }
       setWorkflowError('')
       if (data.ok) {
-        const nodes = (data.load_nodes || []) as LoadNode[]
+        const hidden = hiddenSetFrom(opts?.hiddenNodes)
+        const nodes = dropHidden((data.load_nodes || []) as LoadNode[], hidden)
         setLoadNodes(nodes)
         const mappings: NodeMapping[] = nodes.map((n: LoadNode) => ({
           node_id: n.node_id,
@@ -736,77 +996,107 @@ function ComfyGenBlock({
           portKind: n.field === 'video' ? 'video' as const : 'image' as const,
         }))
         setNodeMappings(mappings)
+        let upstreamInsertCount = 0
         if (nodes.length > 0) {
-          addUpstreamBlocks(nodes)
+          upstreamInsertCount = addUpstreamBlocks(nodes)
         }
 
-        const detectedKsamplers = (data.ksamplers || []) as KSamplerInfo[]
+        const detectedKsamplers = dropHidden((data.ksamplers || []) as KSamplerInfo[], hidden)
         setKsamplers(detectedKsamplers)
-        const initOverrides: Record<string, KSamplerOverride> = {}
-        for (const ks of detectedKsamplers) {
-          initOverrides[ks.node_id] = {
-            steps: ks.steps != null ? String(ks.steps) : '',
-            cfg: ks.cfg != null ? String(ks.cfg) : '',
-            denoise: ks.denoise != null ? String(ks.denoise) : '',
-            sampler_name: ks.sampler_name ?? '',
-            scheduler: ks.scheduler ?? '',
+        setKsamplerOverrides((prev) => {
+          const next: Record<string, KSamplerOverride> = {}
+          for (const ks of detectedKsamplers) {
+            const def = {
+              steps: ks.steps != null ? String(ks.steps) : '',
+              cfg: ks.cfg != null ? String(ks.cfg) : '',
+              denoise: ks.denoise != null ? String(ks.denoise) : '',
+              sampler_name: ks.sampler_name ?? '',
+              scheduler: ks.scheduler ?? '',
+            }
+            next[ks.node_id] = preserve && prev[ks.node_id] ? prev[ks.node_id] : def
           }
-        }
-        setKsamplerOverrides(initOverrides)
+          return next
+        })
 
-        const detectedTextOverrides = (data.text_overrides || []) as TextOverrideInfo[]
+        const detectedTextOverrides = dropHidden((data.text_overrides || []) as TextOverrideInfo[], hidden)
         setTextOverrides(detectedTextOverrides)
-        const initTextValues: Record<string, string> = {}
-        for (const to of detectedTextOverrides) {
-          initTextValues[`${to.node_id}.${to.input_name}`] = to.current_value
-        }
-        setTextValues(initTextValues)
+        setTextValues((prev) => {
+          const next: Record<string, string> = {}
+          for (const to of detectedTextOverrides) {
+            const key = `${to.node_id}.${to.input_name}`
+            next[key] = preserve && prev[key] !== undefined ? prev[key] : to.current_value
+          }
+          return next
+        })
 
-        const detectedResNodes = (data.resolution_nodes || []) as ResolutionNodeInfo[]
+        const detectedResNodes = dropHidden((data.resolution_nodes || []) as ResolutionNodeInfo[], hidden)
         setResolutionNodes(detectedResNodes)
-        const initResOverrides: Record<string, { width: string; height: string }> = {}
-        for (const rn of detectedResNodes) {
-          initResOverrides[rn.node_id] = {
-            width: rn.width != null ? String(rn.width) : '',
-            height: rn.height != null ? String(rn.height) : '',
+        setResolutionOverrides((prev) => {
+          const next: Record<string, { width: string; height: string }> = {}
+          for (const rn of detectedResNodes) {
+            const def = {
+              width: rn.width != null ? String(rn.width) : '',
+              height: rn.height != null ? String(rn.height) : '',
+            }
+            next[rn.node_id] = preserve && prev[rn.node_id] ? prev[rn.node_id] : def
           }
-        }
-        setResolutionOverrides(initResOverrides)
+          return next
+        })
 
-        const detectedFrames = (data.frame_counts || []) as FrameCountInfo[]
+        const detectedFrames = dropHidden((data.frame_counts || []) as FrameCountInfo[], hidden)
         setFrameCounts(detectedFrames)
-        const initFrameOverrides: Record<string, string> = {}
-        for (const fc of detectedFrames) {
-          initFrameOverrides[fc.node_id] = String(fc.value)
-        }
-        setFrameOverrides(initFrameOverrides)
+        setFrameOverrides((prev) => {
+          const next: Record<string, string> = {}
+          for (const fc of detectedFrames) {
+            next[fc.node_id] = preserve && prev[fc.node_id] !== undefined ? prev[fc.node_id] : String(fc.value)
+          }
+          return next
+        })
 
-        const detectedRefVideo = (data.ref_video || []) as RefVideoInfo[]
+        const detectedRefVideo = dropHidden((data.ref_video || []) as RefVideoInfo[], hidden)
         setRefVideo(detectedRefVideo)
-        const initRefOverrides: Record<string, string> = {}
-        for (const rv of detectedRefVideo) {
-          for (const ctrl of rv.controls) {
-            initRefOverrides[`${rv.node_id}.${ctrl.field}`] = String(ctrl.value)
+        setRefVideoOverrides((prev) => {
+          const next: Record<string, string> = {}
+          for (const rv of detectedRefVideo) {
+            for (const ctrl of rv.controls) {
+              const key = `${rv.node_id}.${ctrl.field}`
+              next[key] = preserve && prev[key] !== undefined ? prev[key] : String(ctrl.value)
+            }
           }
-        }
-        setRefVideoOverrides(initRefOverrides)
+          return next
+        })
 
-        const detectedLoras = (data.lora_nodes || []) as LoraNodeInfo[]
+        const detectedLoras = dropHidden((data.lora_nodes || []) as LoraNodeInfo[], hidden)
         setLoraNodes(detectedLoras)
-        const initLoraOverrides: Record<string, LoraOverride> = {}
-        for (const ln of detectedLoras) {
-          initLoraOverrides[ln.node_id] = {
-            lora_name: ln.lora_name,
-            strength_model: ln.strength_model != null ? String(ln.strength_model) : '1',
-            strength_clip: ln.strength_clip != null ? String(ln.strength_clip) : '1',
-            enabled: true,
+        setLoraOverrides((prev) => {
+          const next: Record<string, LoraOverride> = {}
+          for (const ln of detectedLoras) {
+            const def = {
+              lora_name: ln.lora_name,
+              strength_model: ln.strength_model != null ? String(ln.strength_model) : '1',
+              strength_clip: ln.strength_clip != null ? String(ln.strength_clip) : '1',
+              enabled: true,
+            }
+            next[ln.node_id] = preserve && prev[ln.node_id] ? prev[ln.node_id] : def
           }
-        }
-        setLoraOverrides(initLoraOverrides)
+          return next
+        })
+        // Drop any added LoRAs whose anchor node no longer exists in the reloaded workflow
+        const detectedIds = new Set(detectedLoras.map((ln) => ln.node_id))
+        setAddedLoras((prev) => prev.filter((a) => detectedIds.has(a.chain_anchor)))
 
         const otype = (data.output_type as string) || 'unknown'
         setOutputType(otype)
         setOutputHint?.(otype !== 'unknown' ? otype : '')
+        // sgs-ui-m6c: auto-spawn the matching viewer block downstream
+        // alongside the upstream upload spawn above. Passes the upstream
+        // insert count so the viewer lands AFTER this ComfyGen even when
+        // upload blocks were just inserted before it in the same pass
+        // (pipeline.blocks closure is stale until the next render). The
+        // dedupe check makes mount rehydration safe — no duplicate viewers.
+        if (otype === 'image' || otype === 'video') {
+          addDownstreamViewer(otype, upstreamInsertCount)
+        }
         if (otype === 'image' || otype === 'video' || otype === 'unknown') {
           return otype
         }
@@ -826,12 +1116,13 @@ function ComfyGenBlock({
       setRefVideoOverrides({})
       setLoraNodes([])
       setLoraOverrides({})
+      setAddedLoras([])
       setOutputType('')
       setOutputHint?.('')
       return ''
     }
     return ''
-  }, [setLoadNodes, setNodeMappings, addUpstreamBlocks, setKsamplers, setKsamplerOverrides, setTextOverrides, setTextValues, setResolutionNodes, setResolutionOverrides, setFrameCounts, setFrameOverrides, setRefVideo, setRefVideoOverrides, setOutputHint])
+  }, [setLoadNodes, setNodeMappings, addUpstreamBlocks, addDownstreamViewer, setKsamplers, setKsamplerOverrides, setTextOverrides, setTextValues, setResolutionNodes, setResolutionOverrides, setFrameCounts, setFrameOverrides, setRefVideo, setRefVideoOverrides, setOutputHint])
 
   // Re-parse on mount when workflow is restored from session state
   const didMountParse = useRef(false)
@@ -850,10 +1141,10 @@ function ComfyGenBlock({
         })
         const data = await res.json()
         if (!data.ok) return
+        const hidden = hiddenSetFrom(hiddenNodes)
+        setLoadNodes(dropHidden((data.load_nodes || []) as LoadNode[], hidden))
 
-        setLoadNodes((data.load_nodes || []) as LoadNode[])
-
-        const detectedKsamplers = (data.ksamplers || []) as KSamplerInfo[]
+        const detectedKsamplers = dropHidden((data.ksamplers || []) as KSamplerInfo[], hidden)
         setKsamplers(detectedKsamplers)
         // Merge new defaults into existing overrides (preserves user edits, fills missing fields)
         setKsamplerOverrides((prev) => {
@@ -870,10 +1161,10 @@ function ComfyGenBlock({
           return merged
         })
 
-        const detectedTextOverrides = (data.text_overrides || []) as TextOverrideInfo[]
+        const detectedTextOverrides = dropHidden((data.text_overrides || []) as TextOverrideInfo[], hidden)
         setTextOverrides(detectedTextOverrides)
 
-        const detectedResNodes = (data.resolution_nodes || []) as ResolutionNodeInfo[]
+        const detectedResNodes = dropHidden((data.resolution_nodes || []) as ResolutionNodeInfo[], hidden)
         setResolutionNodes(detectedResNodes)
         // Merge resolution overrides
         setResolutionOverrides((prev) => {
@@ -887,7 +1178,7 @@ function ComfyGenBlock({
           return merged
         })
 
-        const detectedFrames = (data.frame_counts || []) as FrameCountInfo[]
+        const detectedFrames = dropHidden((data.frame_counts || []) as FrameCountInfo[], hidden)
         setFrameCounts(detectedFrames)
         setFrameOverrides((prev) => {
           const merged: Record<string, string> = { ...prev }
@@ -897,7 +1188,7 @@ function ComfyGenBlock({
           return merged
         })
 
-        const detectedRefVideo = (data.ref_video || []) as RefVideoInfo[]
+        const detectedRefVideo = dropHidden((data.ref_video || []) as RefVideoInfo[], hidden)
         setRefVideo(detectedRefVideo)
         setRefVideoOverrides((prev) => {
           const merged: Record<string, string> = { ...prev }
@@ -910,7 +1201,7 @@ function ComfyGenBlock({
           return merged
         })
 
-        const detectedLoras2 = (data.lora_nodes || []) as LoraNodeInfo[]
+        const detectedLoras2 = dropHidden((data.lora_nodes || []) as LoraNodeInfo[], hidden)
         setLoraNodes(detectedLoras2)
         setLoraOverrides((prev) => {
           const merged: Record<string, LoraOverride> = { ...prev }
@@ -924,6 +1215,8 @@ function ComfyGenBlock({
           }
           return merged
         })
+        const detectedIds2 = new Set(detectedLoras2.map((ln) => ln.node_id))
+        setAddedLoras((prev) => prev.filter((a) => detectedIds2.has(a.chain_anchor)))
 
         const otype2 = (data.output_type as string) || 'unknown'
         setOutputType(otype2)
@@ -940,11 +1233,73 @@ function ComfyGenBlock({
     const text = await file.text()
     setWorkflowJson(text)
     setWorkflowName(file.name)
+    // sgs-ui-fmy: a user-loaded JSON isn't tied to a preset — clear any
+    // recommendations carried over from a prior preset apply so the
+    // tooltip doesn't lie about the current workflow.
+    setSelectedPresetId('')
+    setAppliedPresetUpdatedAt('')
+    setPresetRecommendations({ global: [], workflow: [] })
+    // sgs-ui-gb4: user-loaded JSON has no preset behind it → hide the
+    // Workflow Settings panel (its declarations come from a preset only).
+    setWorkflowSettings([])
+    setHiddenNodes([])
     const detectedType = await parseWorkflow(text)
     if (detectedType === 'image' || detectedType === 'video') {
       setOutput(detectedType, makePendingOutput(detectedType))
     }
-  }, [blockId, parseWorkflow, resetRuntimeFromBlock, setOutput, setWorkflowJson, setWorkflowName])
+  }, [blockId, parseWorkflow, resetRuntimeFromBlock, setOutput, setWorkflowJson, setWorkflowName, setSelectedPresetId, setAppliedPresetUpdatedAt, setPresetRecommendations, setWorkflowSettings])
+
+  // Refresh the installed-preset list on mount + whenever the user mounts
+  // (cheap GET; the data is from local Settings).
+  useEffect(() => {
+    listInstalledPresets().then(setInstalledPresets).catch(() => setInstalledPresets([]))
+  }, [])
+
+  // sgs-ui-chf: presetSelection encodes "<preset_id>::<workflow_index>" so the
+  // dropdown can show one entry per (preset, workflow) pair without changing
+  // shadcn Select's single-string value contract.
+  const handleApplyPreset = useCallback(async (selection: string, opts?: { preserveOverrides?: boolean }) => {
+    if (!selection) return
+    const { presetId, workflowIdx } = parsePresetSelection(selection)
+    setPresetApplyError('')
+    setPresetApplying(true)
+    try {
+      const detail = await getInstalledPreset(presetId)
+      const flows = detail.workflow_json || []
+      const chosen = flows[workflowIdx]
+      if (!chosen) {
+        setPresetApplyError(`preset '${presetId}' has no workflow at index ${workflowIdx}`)
+        return
+      }
+      const json = JSON.stringify(chosen.json, null, 2)
+      resetRuntimeFromBlock(blockId, { preserveOutputHint: true })
+      setWorkflowJson(json)
+      setWorkflowName(`${presetId} · ${chosen.name}`)
+      setAppliedPresetUpdatedAt(detail.updated_at || '')
+      // sgs-ui-fmy: surface author recommendations next to the workflow
+      // line. recommendations.workflows is keyed by the workflow's display
+      // name (matches `chosen.name`).
+      const recs = detail.recommendations || { global: [], workflows: {} }
+      setPresetRecommendations({
+        global: recs.global || [],
+        workflow: (recs.workflows && recs.workflows[chosen.name]) || [],
+      })
+      // sgs-ui-gb4: pick up author-declared knobs (if any) for this workflow.
+      // The render-time overlap filter drops any (node_id, field) already
+      // covered by an auto-detected panel, so an over-eager preset author
+      // doesn't end up with two UIs for the same field.
+      setWorkflowSettings(Array.isArray(chosen.settings) ? chosen.settings : [])
+      setHiddenNodes(Array.isArray(chosen.hidden_nodes) ? chosen.hidden_nodes : [])
+      const detectedType = await parseWorkflow(json, { hiddenNodes: chosen.hidden_nodes, preserveOverrides: opts?.preserveOverrides })
+      if (detectedType === 'image' || detectedType === 'video') {
+        setOutput(detectedType, makePendingOutput(detectedType))
+      }
+    } catch (err) {
+      setPresetApplyError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setPresetApplying(false)
+    }
+  }, [blockId, parseWorkflow, resetRuntimeFromBlock, setOutput, setWorkflowJson, setWorkflowName, setAppliedPresetUpdatedAt, setPresetRecommendations, setWorkflowSettings])
 
   const handlePngFile = useCallback(async (file: File) => {
     setWorkflowError('')
@@ -961,99 +1316,157 @@ function ComfyGenBlock({
     }
     const json = JSON.stringify(data.workflow)
     setWorkflowJson(json)
-    setWorkflowName(file.name)
+    // sgs-ui-chf: label PNG sources with a stable name; the original filename
+    // is rarely meaningful since the workflow was extracted from the image's
+    // metadata, not the file's content.
+    setWorkflowName('PNG Workflow')
+    // sgs-ui-fmy: PNG-extracted workflows have no preset behind them.
+    setSelectedPresetId('')
+    setAppliedPresetUpdatedAt('')
+    setPresetRecommendations({ global: [], workflow: [] })
+    // sgs-ui-gb4: same — no preset, no Workflow Settings panel.
+    setWorkflowSettings([])
+    setHiddenNodes([])
     const detectedType = await parseWorkflow(json)
     if (detectedType === 'image' || detectedType === 'video') {
       setOutput(detectedType, makePendingOutput(detectedType))
     }
-  }, [blockId, parseWorkflow, resetRuntimeFromBlock, setWorkflowJson, setWorkflowName, setOutput])
+  }, [blockId, parseWorkflow, resetRuntimeFromBlock, setWorkflowJson, setWorkflowName, setOutput, setSelectedPresetId, setAppliedPresetUpdatedAt, setPresetRecommendations, setWorkflowSettings])
 
-  // Polling helper with progress updates
-  // onProgress callback used during batch mode to route status to per-job tracking
-  const pollJob = useCallback(async (jobId: string, onProgress?: (msg: string) => void, signal?: AbortSignal): Promise<Job> => {
-    const maxWait = 600_000
-    const interval = 3_000
-    const start = Date.now()
-
-    while (Date.now() - start < maxWait) {
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
-      const res = await fetch(`${STATUS_ENDPOINT}/${encodeURIComponent(jobId)}`)
-      const data = await res.json()
-      const job = data.job as Record<string, unknown> | undefined
-      if (!job) {
-        await new Promise((r) => setTimeout(r, interval))
-        continue
+  // sgs-ui-dgj: thin wrapper over the pure pollJobUntilTerminal helper.
+  // Pre-fix this had its own 10-min hardcoded ceiling that was stricter
+  // than the backend's RUNPOD_POLL_TIMEOUT_SEC (2400s = 40 min), making
+  // long SVI / Wan jobs spuriously throw "Job timed out" in the UI while
+  // they completed cleanly on the backend. The helper polls until the
+  // backend lands on a terminal status (COMPLETED, FAILED, TIMED_OUT,
+  // CANCELLED) or the AbortSignal fires.
+  const pollJob = useCallback(async (
+    jobId: string,
+    onProgress?: (msg: string) => void,
+    signal?: AbortSignal,
+  ): Promise<Job> => {
+    try {
+      const job = await pollJobUntilTerminal(jobId, {
+        signal,
+        fetchStatus: async (id) => {
+          const res = await fetch(`${STATUS_ENDPOINT}/${encodeURIComponent(id)}`)
+          const data = await res.json()
+          return (data.job as JobLike | undefined) ?? null
+        },
+        sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+        onPoll: (e) => {
+          if (onProgress) {
+            // Batch mode: route to per-job status badge.
+            if (e.stage === 'inference' && e.node != null && e.nodeTotal != null) {
+              const badge = e.step != null && e.totalSteps != null
+                ? `Step ${e.step}/${e.totalSteps}`
+                : (e.message || e.stage)
+              onProgress(badge)
+            } else if (e.stage) {
+              onProgress(e.message || e.stage)
+            } else if (e.remoteStatus === 'IN_QUEUE') {
+              onProgress('Queued')
+            } else if (e.remoteStatus === 'IN_PROGRESS') {
+              onProgress(e.message || 'Running...')
+            } else {
+              onProgress(e.status)
+            }
+          } else {
+            // Single job mode: drive the single-block progress bar + badge.
+            if (e.stage === 'inference' && e.node != null && e.nodeTotal != null) {
+              const badge = e.step != null && e.totalSteps != null
+                ? `Step ${e.step}/${e.totalSteps} (${e.node}/${e.nodeTotal})`
+                : `${e.message} (${e.node}/${e.nodeTotal})`
+              setProgress({
+                stage: e.stage, percent: e.percent, message: e.message,
+                node: e.node, nodeTotal: e.nodeTotal, step: e.step, totalSteps: e.totalSteps,
+              })
+              setStatusMessage(badge)
+            } else if (e.stage) {
+              setProgress({ stage: e.stage, percent: e.percent, message: e.message || e.stage })
+              setStatusMessage(e.message || e.stage)
+            } else if (e.remoteStatus === 'IN_PROGRESS') {
+              setProgress({ stage: 'running', percent: e.percent, message: e.message || 'Running...' })
+              setStatusMessage('Running...')
+            }
+          }
+        },
+      })
+      if (!onProgress) setProgress(null)
+      return job as unknown as Job
+    } catch (err) {
+      if (!onProgress) setProgress(null)
+      // Surface backend missing_models for the UI's "model needs install"
+      // affordance. The helper rethrows a plain Error; we re-fetch the
+      // last job snapshot via the status endpoint to pull missing_models
+      // out, since we don't get it on the throw path.
+      if (err instanceof Error && !(err instanceof DOMException)) {
+        try {
+          const res = await fetch(`${STATUS_ENDPOINT}/${encodeURIComponent(jobId)}`)
+          const data = await res.json()
+          const job = (data.job ?? {}) as { missing_models?: MissingModel[] }
+          if (Array.isArray(job.missing_models) && job.missing_models.length > 0) {
+            setMissingModels(job.missing_models)
+          }
+        } catch { /* best-effort */ }
       }
-
-      const jobStatus = String(job.status || '').toUpperCase()
-
-      if (jobStatus === 'COMPLETED' || jobStatus === 'COMPLETED_WITH_WARNING') {
-        if (!onProgress) setProgress(null)
-        return job as unknown as Job
-      }
-      if (jobStatus === 'FAILED' || jobStatus === 'CANCELLED' || jobStatus === 'TIMED_OUT') {
-        if (!onProgress) setProgress(null)
-        // Check for missing_models structured error
-        const mm = job.missing_models as MissingModel[] | undefined
-        if (mm && Array.isArray(mm) && mm.length > 0) {
-          setMissingModels(mm)
-        }
-        throw new Error((job.error as string) || `Job ${jobStatus}`)
-      }
-
-      const remoteStatus = String(job.remote_status || '').toUpperCase()
-      const stage = (job.progress_stage as string) || ''
-      const percent = (job.progress_percent as number) ?? 0
-      const message = (job.progress_message as string) || ''
-      const node = job.progress_node as number | undefined
-      const nodeTotal = job.progress_node_total as number | undefined
-      const step = job.progress_step as number | undefined
-      const totalSteps = job.progress_total_steps as number | undefined
-
-      if (onProgress) {
-        // Batch mode: route to per-job status
-        if (stage === 'inference' && node != null && nodeTotal != null) {
-          const badge = step != null && totalSteps != null ? `Step ${step}/${totalSteps}` : (message || stage)
-          onProgress(badge)
-        } else if (stage) {
-          onProgress(message || stage)
-        } else if (remoteStatus === 'IN_QUEUE') {
-          onProgress('Queued')
-        } else if (remoteStatus === 'IN_PROGRESS') {
-          onProgress(message || 'Running...')
-        } else {
-          onProgress(jobStatus)
-        }
-      } else {
-        // Single job mode: update badge + progress bar directly
-        if (stage === 'inference' && node != null && nodeTotal != null) {
-          const badge = step != null && totalSteps != null
-            ? `Step ${step}/${totalSteps} (${node}/${nodeTotal})`
-            : `${message} (${node}/${nodeTotal})`
-          setProgress({ stage, percent, message, node, nodeTotal, step, totalSteps })
-          setStatusMessage(badge)
-        } else if (stage) {
-          setProgress({ stage, percent, message: message || stage })
-          setStatusMessage(message || stage)
-        } else if (remoteStatus === 'IN_PROGRESS') {
-          setProgress({ stage: 'running', percent, message: message || 'Running...' })
-          setStatusMessage('Running...')
-        }
-      }
-
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
-      await new Promise((r) => setTimeout(r, interval))
+      throw err
     }
-    if (!onProgress) setProgress(null)
-    throw new Error('Job timed out')
   }, [setStatusMessage])
+
+  // sgs-ui-gb4: <node_id>.<field> keys already driven by an auto-detected
+  // panel (KSampler, LoRA, Resolution, Frame, RefVideo, LoadNode, Text).
+  // The Workflow Settings panel hides any overlapping entries — auto-detect
+  // wins. Logic lives in workflow-settings.ts so the overlap rule is
+  // unit-testable without mounting the 2,500-line component.
+  const autoDetectedKeys = useMemo(
+    () => collectAutoDetectedKeys({
+      ksamplers, loraNodes, resolutionNodes, frameCounts, refVideo, loadNodes, textOverrides,
+    }),
+    [ksamplers, loraNodes, resolutionNodes, frameCounts, refVideo, loadNodes, textOverrides],
+  )
+
+  const visibleWorkflowSettings = useMemo(
+    () => filterVisibleSettings(workflowSettings, autoDetectedKeys),
+    [workflowSettings, autoDetectedKeys],
+  )
+
+  // sgs-ui-gb4: pull each declared knob's CURRENT value out of the loaded
+  // workflow JSON so the input renders pre-populated (e.g. wan-animate
+  // Replace Face ships node 554 = 150 → user sees "150" in the Mask
+  // Expansion input, not a blank field with only "Workflow default"
+  // placeholder text).
+  const workflowSettingDefaults = useMemo(
+    () => extractWorkflowSettingDefaults(workflowJson, workflowSettings),
+    [workflowJson, workflowSettings],
+  )
+
+  // Active scope key for the per-(preset, workflow) override map. Empty when
+  // no preset is selected → panel is hidden, so the key is irrelevant.
+  const settingsScope = selectedPresetId
+  const workflowSettingsOverrides = workflowSettingsOverridesByScope[settingsScope] || {}
+  const setWorkflowSettingsOverride = useCallback((nodeField: string, value: string) => {
+    setWorkflowSettingsOverridesByScope((prev) => ({
+      ...prev,
+      [settingsScope]: { ...(prev[settingsScope] || {}), [nodeField]: value },
+    }))
+  }, [settingsScope, setWorkflowSettingsOverridesByScope])
+  const resetWorkflowSettingsOverride = useCallback((nodeField: string) => {
+    setWorkflowSettingsOverridesByScope((prev) => {
+      const cur = { ...(prev[settingsScope] || {}) }
+      delete cur[nodeField]
+      return { ...prev, [settingsScope]: cur }
+    })
+  }, [settingsScope, setWorkflowSettingsOverridesByScope])
 
   // Build base overrides from current UI state (shared by single and batch paths)
   const buildBaseOverrides = useCallback((freshInputs: Record<string, unknown>) => {
     const fileInputs: Record<string, { field: string; media_url: string }> = {}
     for (const mapping of nodeMappings) {
-      const mediaUrl = toMediaUrl(mapping.portKind === 'video' ? freshInputs.video : freshInputs.image)
+      const kind = mapping.portKind === 'video' ? 'video' : 'image'
+      const mediaUrl = toMediaUrl(kind === 'video' ? freshInputs.video : freshInputs.image, kind)
       if (mediaUrl) fileInputs[mapping.node_id] = { field: mapping.field, media_url: mediaUrl }
+      else throw new Error(`Missing upstream ${mapping.portKind} for ComfyUI load node ${mapping.node_id}`)
     }
     const upstreamPromptText = typeof freshInputs.prompt === 'string' ? freshInputs.prompt.trim()
       : Array.isArray(freshInputs.prompt) ? ((freshInputs.prompt as string[]).filter(Boolean)[0] || '').trim() : ''
@@ -1063,9 +1476,18 @@ function ComfyGenBlock({
       loraNodes, loraOverrides, autoSelect, autoNumeric,
       textOverrides, textValues, textUpstreamFlags, upstreamPromptText,
     })
-    return { fileInputs, overrides, bypassLoras }
-  }, [nodeMappings, ksamplers, ksamplerOverrides, resolutionNodes, resolutionOverrides, frameCounts, frameOverrides, refVideo, refVideoOverrides, loraNodes, loraOverrides, autoSelect, autoNumeric, textOverrides, textValues, textUpstreamFlags])
+    // sgs-ui-gb4: merge user-edited Workflow Settings knobs as additional
+    // <node_id>.<field> entries. Auto-detected fields win (the panel doesn't
+    // render an overlapping row, and mergeSettingsOverrides won't clobber an
+    // existing key either — belt + suspenders).
+    const merged = mergeSettingsOverrides(overrides, visibleWorkflowSettings, workflowSettingsOverrides)
+    return { fileInputs, overrides: merged, bypassLoras }
+  }, [nodeMappings, ksamplers, ksamplerOverrides, resolutionNodes, resolutionOverrides, frameCounts, frameOverrides, refVideo, refVideoOverrides, loraNodes, loraOverrides, autoSelect, autoNumeric, textOverrides, textValues, textUpstreamFlags, visibleWorkflowSettings, workflowSettingsOverrides])
 
+  // Timers/listeners live inside registerExecute's closure and are cleared
+  // on AbortSignal (see onAbort handlers below) — react-doctor's
+  // effect-needs-cleanup rule doesn't trace through closures.
+  // react-doctor-disable-next-line react-doctor/effect-needs-cleanup
   useEffect(() => {
     registerExecute(async (freshInputs, signal) => {
       if (!workflowJson.trim()) throw new Error('No workflow loaded')
@@ -1099,6 +1521,15 @@ function ComfyGenBlock({
           // Use a synthetic key; the batch executor will fan out to all upstream text fields
           axes.push({ key: '__upstream_prompt__', values: upstreamPrompts, label: 'prompt' })
         }
+      }
+
+      // Auto-detect upstream image array → add as batch axis
+      const upstreamImageRaw = freshInputs.image
+      const upstreamImages = Array.isArray(upstreamImageRaw)
+        ? toDisplayUrls(upstreamImageRaw)
+        : []
+      if (upstreamImages.length > 1 && nodeMappings.some((m) => m.portKind === 'image')) {
+        axes.push({ key: '__upstream_image__', values: upstreamImages, label: 'image' })
       }
 
       if (axes.length > 0) {
@@ -1151,6 +1582,7 @@ function ComfyGenBlock({
 
         // Cancel all in-flight on abort
         const onAbort = () => {
+          if (batchUpdateTimer) { clearTimeout(batchUpdateTimer); batchUpdateTimer = null }
           for (const jid of activeJobIds) {
             fetch(`${CANCEL_ENDPOINT}/${encodeURIComponent(jid)}`, { method: 'POST' }).catch(() => {})
           }
@@ -1174,15 +1606,28 @@ function ComfyGenBlock({
                 }
               }
             }
+            // Expand synthetic __upstream_image__ key to file_inputs per combo
+            let comboFileInputs = fileInputs
+            if (merged.__upstream_image__) {
+              const imageUrl = merged.__upstream_image__
+              delete merged.__upstream_image__
+              comboFileInputs = { ...fileInputs }
+              for (const mapping of nodeMappings) {
+                if (mapping.portKind === 'image') {
+                  comboFileInputs[mapping.node_id] = { field: mapping.field, media_url: imageUrl }
+                }
+              }
+            }
             const res = await fetch(RUN_ENDPOINT, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 endpoint_id: endpointId || undefined, workflow,
-                file_inputs: fileInputs,
+                file_inputs: comboFileInputs,
                 overrides: Object.keys(merged).length > 0 ? merged : undefined,
                 lock_seed: lockSeed || undefined,
                 bypass_loras: bypassLoras.length > 0 ? bypassLoras : undefined,
+                added_loras: addedLoras.length > 0 ? serializeAddedLoras(addedLoras) : undefined,
               }),
             })
             const data = await res.json()
@@ -1305,6 +1750,7 @@ function ComfyGenBlock({
           overrides: Object.keys(baseOverrides).length > 0 ? baseOverrides : undefined,
           lock_seed: lockSeed || undefined,
           bypass_loras: bypassLoras.length > 0 ? bypassLoras : undefined,
+          added_loras: addedLoras.length > 0 ? serializeAddedLoras(addedLoras) : undefined,
         }),
       })
       const data = await res.json()
@@ -1365,6 +1811,10 @@ function ComfyGenBlock({
       setStatusMessage('Done')
       setExecutionStatus?.('completed')
     })
+    return () => {
+      // Unregister on unmount/re-run so a stale closure can't be invoked
+      registerExecute(async () => {})
+    }
   })
 
   // Group text overrides by their label (node title) for collapsible sections
@@ -1380,7 +1830,7 @@ function ComfyGenBlock({
       {/* Automation combination counter */}
       {automateEnabled && automationAxes.length > 0 && (
         <div className="flex items-center gap-2 rounded-md border border-amber-500/20 bg-amber-500/5 px-3 py-1.5">
-          <svg className="w-3.5 h-3.5 text-amber-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
+          <svg className="size-3.5 text-amber-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
           <span className="text-[11px] text-amber-400 font-medium">
             {combinationCount} combo{combinationCount !== 1 ? 's' : ''}
           </span>
@@ -1388,7 +1838,7 @@ function ComfyGenBlock({
             ({automationAxes.map((a) => `${a.values.length} ${a.label}`).join(' x ')})
           </span>
           <span className="flex items-center gap-1 text-[10px] text-muted-foreground shrink-0">
-            <svg className="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M16 18l6-6-6-6"/><path d="M8 6l-6 6 6 6"/></svg>
+            <svg className="size-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M16 18l6-6-6-6"/><path d="M8 6l-6 6 6 6"/></svg>
             <select
               className="bg-transparent border border-amber-500/30 rounded px-1 py-0 text-[10px] text-amber-400 h-5"
               value={maxParallel}
@@ -1450,8 +1900,8 @@ function ComfyGenBlock({
         <div className="rounded-md border border-red-500/20 bg-red-500/5 px-3 py-2 space-y-2">
           <p className="text-xs text-red-400 font-medium">Missing models on endpoint:</p>
           <div className="space-y-0.5">
-            {missingModels.map((m, i) => (
-              <div key={i} className="flex items-center gap-2 text-[11px]">
+            {missingModels.map((m) => (
+              <div key={m.filename} className="flex items-center gap-2 text-[11px]">
                 <span className={`w-2 h-2 rounded-full shrink-0 ${m.download_url ? 'bg-green-500' : 'bg-red-500'}`} />
                 <span className="text-muted-foreground truncate">{m.filename}</span>
                 <span className="text-muted-foreground/50 text-[10px] shrink-0">({m.class_type})</span>
@@ -1475,13 +1925,13 @@ function ComfyGenBlock({
                 )}
                 {downloadRunning && (
                   <div className="flex items-center gap-2 text-[11px] text-amber-400 animate-pulse">
-                    <svg className="w-3 h-3 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+                    <svg className="size-3 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
                     {downloadStatus}
                   </div>
                 )}
                 {!downloadRunning && downloadStatus.startsWith('Downloaded') && (
                   <p className="text-[11px] text-green-400">
-                    {downloadStatus} — run pipeline again
+                    {downloadStatus}; run pipeline again
                   </p>
                 )}
                 {downloadError && (
@@ -1489,7 +1939,7 @@ function ComfyGenBlock({
                 )}
                 {notDownloadable.length > 0 && (
                   <p className="text-[10px] text-muted-foreground">
-                    {notDownloadable.length} model{notDownloadable.length !== 1 ? 's' : ''} cannot be auto-downloaded — install manually:
+                    {notDownloadable.length} model{notDownloadable.length !== 1 ? 's' : ''} cannot be auto-downloaded; install manually:
                     {notDownloadable.map((m) => ` ${m.filename}`).join(',')}
                   </p>
                 )}
@@ -1501,8 +1951,8 @@ function ComfyGenBlock({
 
       {cliMissing && (
         <div className="rounded-md border border-yellow-500/30 bg-yellow-500/10 px-3 py-2 text-[11px] text-yellow-200">
-          <span className="font-medium">comfy-gen CLI not found.</span>{' '}
-          Install it with <code className="rounded bg-muted px-1 py-0.5 text-[10px]">pip install comfy-gen</code> and restart the app.
+          <span className="font-medium">ComfyGen CLI unavailable.</span>{' '}
+          {cliMissing}
         </div>
       )}
       {/* Progress */}
@@ -1521,63 +1971,205 @@ function ComfyGenBlock({
         </div>
       )}
 
-      {/* Endpoint ID */}
-      <div className="space-y-1">
-        <Label className="text-xs">Endpoint ID</Label>
-        <Input
-          value={endpointId}
-          onChange={(e) => persistEndpoint(e.target.value)}
-          placeholder="RunPod endpoint ID (or from .env)"
-          className="h-8 text-xs"
-        />
-      </div>
+      {/* sgs-ui-chf: header line — current workflow at a glance. Replaces
+          the full-width endpoint section that previously dominated the top
+          of the block. */}
+      {workflowName && (
+        <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+          <span>Current workflow:</span>
+          <span className="font-medium text-foreground truncate">{workflowName}</span>
+          {/* sgs-ui-fmy: lightbulb icon hidden entirely when both scopes are
+              empty (no recommendations applicable to the current workflow). */}
+          <PresetRecommendationsTooltip
+            workflowName={workflowName}
+            globalRecs={presetRecommendations.global}
+            workflowRecs={presetRecommendations.workflow}
+          />
+        </div>
+      )}
 
-      {/* Workflow upload */}
-      <div className="space-y-1">
-        <Label className="text-xs">Workflow</Label>
-        <input
-          ref={workflowFileRef}
-          type="file"
-          accept=".json"
-          className="sr-only"
-          onChange={(e) => {
-            const file = e.target.files?.[0]
-            if (file) handleWorkflowFile(file)
-          }}
-        />
-        <input
-          ref={pngFileRef}
-          type="file"
-          accept="image/png"
-          className="sr-only"
-          onChange={(e) => {
-            const file = e.target.files?.[0]
-            if (file) handlePngFile(file)
-          }}
-        />
-        <div className="flex items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-8 text-xs"
-            onClick={() => workflowFileRef.current?.click()}
-          >
-            Load JSON
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-8 text-xs"
-            onClick={() => pngFileRef.current?.click()}
-          >
-            From PNG
-          </Button>
-          {workflowName && (
-            <span className="text-[11px] text-muted-foreground truncate max-w-[140px]">{workflowName}</span>
+      {endpointMissing && (
+        <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 space-y-2">
+          <div>
+            <p className="text-xs font-medium text-amber-200">ComfyGen app is not set up</p>
+            <p className="text-[11px] text-muted-foreground">
+              This block runs ComfyUI workflows through a ComfyGen Modal app.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              size="sm"
+              className="h-7 text-xs"
+              onClick={openComfyGenSetup}
+            >
+              Set up ComfyGen
+            </Button>
+            <a
+              href="/settings?tab=endpoints"
+              className="inline-flex h-7 items-center rounded border border-border px-2 text-xs text-muted-foreground hover:text-foreground"
+            >
+              Settings
+            </a>
+          </div>
+        </div>
+      )}
+
+      {/* sgs-ui-chf: endpoint chip — only in advanced mode. Compact single
+          line with an inline override toggle. Default mode hides this
+          entirely; the endpoint resolves from Settings silently. */}
+      {advancedMode && (
+        <div className="flex items-center gap-2 text-[11px]">
+          <span className="text-muted-foreground">Endpoint:</span>
+          {endpointEditing ? (
+            <>
+              <Input
+                value={endpointIdOverride}
+                onChange={(e) => persistEndpoint(e.target.value)}
+                placeholder={settingsEndpointId ?? 'ComfyGen app name'}
+                className="h-6 text-xs flex-1 max-w-[260px]"
+                autoFocus
+              />
+              <Button
+                type="button" variant="ghost" size="sm"
+                className="h-6 px-2 text-[10px]"
+                onClick={() => setEndpointEditing(false)}
+              >
+                Save endpoint
+              </Button>
+            </>
+          ) : (
+            <>
+              <span className="font-mono text-foreground truncate max-w-[180px]">
+                {endpointId || '(none)'}
+              </span>
+              <span className="text-muted-foreground/70">
+                · {endpointIdOverride.trim() ? 'override' : 'from Settings'}
+              </span>
+              <Button
+                type="button" variant="ghost" size="sm"
+                className="h-5 px-1.5 text-[10px] ml-auto"
+                onClick={() => setEndpointEditing(true)}
+              >
+                override
+              </Button>
+            </>
           )}
         </div>
+      )}
+
+      {/* Workflow upload + preset picker */}
+      <div className="space-y-1">
+        <Label className="text-xs">Workflow</Label>
+        {installedPresets.length > 0 ? (
+          <div className="flex items-center gap-2">
+            <Select
+              value={selectedPresetId}
+              onValueChange={(v) => {
+                setSelectedPresetId(v)
+                handleApplyPreset(v)
+              }}
+            >
+              <SelectTrigger className="h-8 text-xs flex-1">
+                <SelectValue placeholder="Load from preset…" />
+              </SelectTrigger>
+              <SelectContent>
+                {installedPresets.flatMap((p) =>
+                  (p.workflows && p.workflows.length > 0 ? p.workflows : [{ name: 'Default' }]).map((w, i) => (
+                    <SelectItem
+                      key={`${p.preset_id}::${w.name}`}
+                      value={`${p.preset_id}::${i}`}
+                      className="text-xs"
+                    >
+                      {p.preset_id} · {w.name}
+                    </SelectItem>
+                  ))
+                )}
+              </SelectContent>
+            </Select>
+            {selectedPresetId && selectedInstalledPreset && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-label="Reload preset"
+                title={presetNeedsReload
+                  ? 'Installed preset metadata changed. Reload this workflow from the refreshed preset.'
+                  : 'Reload this workflow from the installed preset.'}
+                onClick={() => handleApplyPreset(selectedPresetId, { preserveOverrides: true })}
+                disabled={presetApplying}
+                className={`h-8 shrink-0 px-2 gap-1 border ${
+                  presetNeedsReload
+                    ? 'border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20 hover:text-amber-100'
+                    : 'border-border text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <RefreshCw className={`size-3 ${presetApplying ? 'animate-spin' : ''}`} />
+                <span className="text-[10px]">{presetNeedsReload ? 'Preset updated' : 'Reload'}</span>
+              </Button>
+            )}
+            {presetApplying && (
+              <span className="text-[10px] text-muted-foreground">applying…</span>
+            )}
+          </div>
+        ) : (
+          <div className="rounded-md border border-border/60 bg-muted/20 p-3 space-y-2">
+            <p className="text-[11px] text-muted-foreground">
+              No presets installed yet.{' '}
+            <a
+              href="/presets"
+              className="underline hover:text-foreground"
+            >
+              Install one
+            </a>{' '}
+              to load a workflow + models in one click.
+            </p>
+            {!advancedMode && (
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-[11px] text-muted-foreground">
+                  Or enable advanced mode to load your own workflow JSON or PNG.
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 shrink-0 text-xs"
+                  onClick={toggleAdvancedMode}
+                >
+                  Enable Advanced
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+        {presetApplyError && (
+          <p className="text-[10px] text-red-400">{presetApplyError}</p>
+        )}
+        {/* sgs-ui-chf: Load JSON / From PNG are advanced-mode only — operators
+            on a preset shouldn't see these. Auto button in the header is gated
+            by the same flag (see setHeaderActions effect). */}
+        {advancedMode && (
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 text-xs"
+              onClick={openWorkflowJson}
+            >
+              Load JSON
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 text-xs"
+              onClick={openWorkflowPng}
+            >
+              From PNG
+            </Button>
+          </div>
+        )}
         {workflowError && (
           <p className="text-[10px] text-red-400">{workflowError}</p>
         )}
@@ -1600,19 +2192,24 @@ function ComfyGenBlock({
         </div>
       )}
 
-      {/* Detected input nodes */}
-      {loadNodes.length > 0 && (
-        <div className="space-y-1">
-          <Label className="text-xs">Detected Inputs</Label>
-          {loadNodes.map((node) => (
-            <div key={node.node_id} className="flex items-center gap-2 text-[11px] text-muted-foreground">
-              <span>#{node.node_id}</span>
-              <span className="truncate">{node.class_type}</span>
-              <span className="ml-auto text-[10px] rounded bg-muted px-1.5 py-0.5">
-                {node.field}
-              </span>
-            </div>
-          ))}
+      {/* sgs-ui-m6c: Detected Inputs panel removed. Upstream upload blocks
+          (Upload Image / Video Loader) are auto-spawned via
+          addUpstreamBlocks() on workflow load; loadNodes still drives that
+          logic + nodeMappings, so it stays in state — just not rendered. */}
+      {(hasImageInputMappings || hasVideoInputMappings) && (
+        <div className="space-y-1.5 rounded border border-border/60 bg-muted/10 p-2">
+          <div className="space-y-0.5">
+            <Label className="text-[11px]">Upstream media sources</Label>
+            <p className="text-[10px] text-muted-foreground">
+              Source mode chooses which upstream media reaches ComfyGen. Workflow mappings still decide which ComfyUI load nodes receive it.
+            </p>
+          </div>
+          {hasImageInputMappings && (
+            <SourceModeControl blockId={blockId} inputName="image" inputKind={PORT_IMAGE} label="Images" />
+          )}
+          {hasVideoInputMappings && (
+            <SourceModeControl blockId={blockId} inputName="video" inputKind={PORT_VIDEO} label="Videos" />
+          )}
         </div>
       )}
 
@@ -1763,7 +2360,7 @@ function ComfyGenBlock({
             return (
             <div key={ks.node_id} className="space-y-1">
               {ksamplers.length > 1 && (
-                <span className="text-[10px] text-muted-foreground">{ks.label || `#{ks.node_id} ${ks.class_type}`}</span>
+                <span className="text-[10px] text-muted-foreground">{ks.label || `#${ks.node_id} ${ks.class_type}`}</span>
               )}
               {numericFields.length > 0 && (
               <div className={`grid gap-2`} style={{ gridTemplateColumns: `repeat(${Math.min(numericFields.length, 3)}, 1fr)` }}>
@@ -1808,90 +2405,289 @@ function ComfyGenBlock({
           })}
           {ksamplers.length > 3 && (
             <p className="text-[10px] text-yellow-500">
-              {ksamplers.length} KSamplers detected — only showing first 3
+              {ksamplers.length} KSamplers detected; only showing first 3
             </p>
           )}
         </CollapsibleSection>
       )}
 
-      {/* LoRA overrides */}
-      {loraNodes.length > 0 && (
-        <CollapsibleSection
-          label="LoRAs"
-          badge={(() => {
-            const enabledCount = loraNodes.filter((ln) => loraOverrides[ln.node_id]?.enabled !== false).length
-            return enabledCount === loraNodes.length ? `${loraNodes.length}` : `${enabledCount}/${loraNodes.length}`
-          })()}
-        >
-          {loraNodes.map((ln) => {
-            const ov = loraOverrides[ln.node_id]
-            const hasClip = ln.class_type === 'LoraLoader'
-            const isEnabled = ov?.enabled !== false
-            return (
-              <div key={ln.node_id} className="space-y-1.5">
-                {loraNodes.length > 1 && (
-                  <span className="text-[10px] text-muted-foreground">{ln.label}</span>
-                )}
-                <div className="flex items-center gap-2">
-                  <div className={`min-w-0 flex-1 ${isEnabled ? '' : 'opacity-50 pointer-events-none'}`}>
-                    {availableLoras.length > 0 ? (
-                      <AutoSelectMulti
-                        value={ov?.lora_name || ln.lora_name}
-                        onValueChange={(v) => setLoraOverrides((prev) => ({ ...prev, [ln.node_id]: { ...prev[ln.node_id], lora_name: v } }))}
-                        options={availableLoras}
-                        selectedValues={autoSelect[`${ln.node_id}.lora_name`] || []}
-                        onSelectedChange={(vals) => setAutoSelect((prev) => ({ ...prev, [`${ln.node_id}.lora_name`]: vals }))}
-                        automateEnabled={automateEnabled}
-                        placeholder={ln.lora_name}
-                        triggerClassName="h-7 text-xs"
-                      />
-                    ) : (
-                      <Input
-                        value={ov?.lora_name ?? ln.lora_name}
-                        onChange={(e) => setLoraOverrides((prev) => ({
-                          ...prev,
-                          [ln.node_id]: { ...prev[ln.node_id], lora_name: e.target.value },
-                        }))}
-                        placeholder={ln.lora_name}
-                        className="h-7 text-xs"
-                      />
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setLoraOverrides((prev) => ({
-                      ...prev,
-                      [ln.node_id]: { ...prev[ln.node_id], enabled: !isEnabled },
-                    }))}
-                    className={`relative shrink-0 w-8 h-[18px] rounded-full transition-colors ${
-                      isEnabled ? 'bg-blue-600' : 'bg-muted-foreground/30'
-                    }`}
-                  >
-                    <span className={`absolute top-[2px] left-[2px] w-[14px] h-[14px] rounded-full bg-white transition-transform ${
-                      isEnabled ? 'translate-x-[14px]' : 'translate-x-0'
-                    }`} />
-                  </button>
-                </div>
-                <div className={`space-y-1 ${isEnabled ? '' : 'opacity-50 pointer-events-none'}`}>
-                  <AutoSliderInput
-                    label="Model"
-                    value={ov?.strength_model ?? (ln.strength_model != null ? String(ln.strength_model) : '1')}
-                    onChange={(v) => setLoraOverrides((prev) => ({ ...prev, [ln.node_id]: { ...prev[ln.node_id], strength_model: v } }))}
-                    multiValues={autoNumeric[`${ln.node_id}.strength_model`] || []}
-                    onMultiChange={(vals) => setAutoNumeric((prev) => ({ ...prev, [`${ln.node_id}.strength_model`]: vals }))}
-                    automateEnabled={automateEnabled}
-                  />
-                  {hasClip && (
-                    <AutoSliderInput
-                      label="CLIP"
-                      value={ov?.strength_clip ?? (ln.strength_clip != null ? String(ln.strength_clip) : '1')}
-                      onChange={(v) => setLoraOverrides((prev) => ({ ...prev, [ln.node_id]: { ...prev[ln.node_id], strength_clip: v } }))}
-                      multiValues={autoNumeric[`${ln.node_id}.strength_clip`] || []}
-                      onMultiChange={(vals) => setAutoNumeric((prev) => ({ ...prev, [`${ln.node_id}.strength_clip`]: vals }))}
+      {/* LoRA overrides — grouped by chain */}
+      {loraNodes.length > 0 && (() => {
+        // Group loraNodes by chain_id (fallback 0 for legacy data without chain_id)
+        const chainsMap = new Map<number, LoraNodeInfo[]>()
+        for (const ln of loraNodes) {
+          const cid = ln.chain_id ?? 0
+          const arr = chainsMap.get(cid) ?? []
+          arr.push(ln)
+          chainsMap.set(cid, arr)
+        }
+        const chains = Array.from(chainsMap.entries()).sort((a, b) => a[0] - b[0])
+        const enabledCount = loraNodes.filter((ln) => loraOverrides[ln.node_id]?.enabled !== false).length
+        const totalCount = loraNodes.length + addedLoras.length
+        const enabledTotal = enabledCount + addedLoras.length
+        const showChainBadges = chains.length > 1
+
+        const renderOriginalRow = (ln: LoraNodeInfo) => {
+          const ov = loraOverrides[ln.node_id]
+          const hasClip = ln.class_type === 'LoraLoader'
+          const isEnabled = ov?.enabled !== false
+          return (
+            <div key={`orig-${ln.node_id}`} className="space-y-1.5">
+              <span className="text-[10px] text-muted-foreground">{ln.label}</span>
+              <div className="flex items-center gap-2">
+                <div className={`min-w-0 flex-1 ${isEnabled ? '' : 'opacity-50 pointer-events-none'}`}>
+                  {availableLoras.length > 0 ? (
+                    <AutoSelectMulti
+                      value={ov?.lora_name || ln.lora_name}
+                      onValueChange={(v) => setLoraOverrides((prev) => ({ ...prev, [ln.node_id]: { ...prev[ln.node_id], lora_name: v } }))}
+                      options={availableLoras}
+                      selectedValues={autoSelect[`${ln.node_id}.lora_name`] || []}
+                      onSelectedChange={(vals) => setAutoSelect((prev) => ({ ...prev, [`${ln.node_id}.lora_name`]: vals }))}
                       automateEnabled={automateEnabled}
+                      placeholder={ln.lora_name}
+                      triggerClassName="h-7 text-xs"
+                    />
+                  ) : (
+                    <Input
+                      value={ov?.lora_name ?? ln.lora_name}
+                      onChange={(e) => setLoraOverrides((prev) => ({
+                        ...prev,
+                        [ln.node_id]: { ...prev[ln.node_id], lora_name: e.target.value },
+                      }))}
+                      placeholder={ln.lora_name}
+                      className="h-7 text-xs"
                     />
                   )}
                 </div>
+                <button
+                  type="button"
+                  aria-label={isEnabled ? `Disable LoRA ${ln.label}` : `Enable LoRA ${ln.label}`}
+                  onClick={() => setLoraOverrides((prev) => ({
+                    ...prev,
+                    [ln.node_id]: { ...prev[ln.node_id], enabled: !isEnabled },
+                  }))}
+                  className={`relative shrink-0 w-8 h-[18px] rounded-full transition-colors ${
+                    isEnabled ? 'bg-blue-600' : 'bg-muted-foreground/30'
+                  }`}
+                >
+                  <span className={`absolute top-[2px] left-[2px] w-[14px] h-[14px] rounded-full bg-white transition-transform ${
+                    isEnabled ? 'translate-x-[14px]' : 'translate-x-0'
+                  }`} />
+                </button>
+              </div>
+              <div className={`space-y-1 ${isEnabled ? '' : 'opacity-50 pointer-events-none'}`}>
+                <AutoSliderInput
+                  label="Model"
+                  value={ov?.strength_model ?? (ln.strength_model != null ? String(ln.strength_model) : '1')}
+                  onChange={(v) => setLoraOverrides((prev) => ({ ...prev, [ln.node_id]: { ...prev[ln.node_id], strength_model: v } }))}
+                  multiValues={autoNumeric[`${ln.node_id}.strength_model`] || []}
+                  onMultiChange={(vals) => setAutoNumeric((prev) => ({ ...prev, [`${ln.node_id}.strength_model`]: vals }))}
+                  automateEnabled={automateEnabled}
+                />
+                {hasClip && (
+                  <AutoSliderInput
+                    label="CLIP"
+                    value={ov?.strength_clip ?? (ln.strength_clip != null ? String(ln.strength_clip) : '1')}
+                    onChange={(v) => setLoraOverrides((prev) => ({ ...prev, [ln.node_id]: { ...prev[ln.node_id], strength_clip: v } }))}
+                    multiValues={autoNumeric[`${ln.node_id}.strength_clip`] || []}
+                    onMultiChange={(vals) => setAutoNumeric((prev) => ({ ...prev, [`${ln.node_id}.strength_clip`]: vals }))}
+                    automateEnabled={automateEnabled}
+                  />
+                )}
+              </div>
+            </div>
+          )
+        }
+
+        const renderAddedRow = (a: AddedLora, colors: typeof CHAIN_COLORS[number]) => {
+          const hasClip = a.class_type === 'LoraLoader'
+          const updateAdded = (patch: Partial<AddedLora>) =>
+            setAddedLoras((prev) => prev.map((x) => (x.id === a.id ? { ...x, ...patch } : x)))
+          const removeAdded = () =>
+            setAddedLoras((prev) => prev.filter((x) => x.id !== a.id))
+          return (
+            <div key={`added-${a.id}`} className={`space-y-1.5 pl-2 border-l-2 border-dashed ${colors.border}`}>
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] text-muted-foreground">
+                  added <span className="text-[9px] opacity-60">({a.class_type === 'LoraLoader' ? 'with CLIP' : 'model only'})</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={removeAdded}
+                  title="Remove added LoRA"
+                  className="text-[10px] text-muted-foreground hover:text-red-400 px-1"
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="min-w-0 flex-1">
+                  <AutoSelectMulti
+                    value={a.lora_name || ''}
+                    onValueChange={(v) => updateAdded({ lora_name: v })}
+                    options={availableLoras}
+                    selectedValues={[]}
+                    onSelectedChange={() => {}}
+                    automateEnabled={false}
+                    placeholder="Pick a LoRA..."
+                    triggerClassName="h-7 text-xs"
+                  />
+                </div>
+              </div>
+              <div className="space-y-1">
+                <AutoSliderInput
+                  label="Model"
+                  value={a.strength_model}
+                  onChange={(v) => updateAdded({ strength_model: v })}
+                  multiValues={[]}
+                  onMultiChange={() => {}}
+                  automateEnabled={false}
+                />
+                {hasClip && (
+                  <AutoSliderInput
+                    label="CLIP"
+                    value={a.strength_clip}
+                    onChange={(v) => updateAdded({ strength_clip: v })}
+                    multiValues={[]}
+                    onMultiChange={() => {}}
+                    automateEnabled={false}
+                  />
+                )}
+              </div>
+            </div>
+          )
+        }
+
+        return (
+          <CollapsibleSection
+            label="LoRAs"
+            badge={enabledTotal === totalCount ? `${totalCount}` : `${enabledTotal}/${totalCount}`}
+          >
+            {chains.map(([cid, chainNodes]) => {
+              const colors = CHAIN_COLORS[cid % CHAIN_COLORS.length]
+              const tail = chainNodes[chainNodes.length - 1]
+              const addedForChain = addedLoras.filter((a) => a.chain_anchor === tail.node_id)
+              const addLora = () => {
+                const newEntry: AddedLora = {
+                  id: (typeof crypto !== 'undefined' && 'randomUUID' in crypto)
+                    ? crypto.randomUUID()
+                    : `added_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+                  chain_anchor: tail.node_id,
+                  class_type: tail.class_type === 'LoraLoader' ? 'LoraLoader' : 'LoraLoaderModelOnly',
+                  lora_name: (loraOverrides[tail.node_id]?.lora_name || tail.lora_name || ''),
+                  strength_model: (loraOverrides[tail.node_id]?.strength_model
+                    || (tail.strength_model != null ? String(tail.strength_model) : '1')),
+                  strength_clip: (loraOverrides[tail.node_id]?.strength_clip
+                    || (tail.strength_clip != null ? String(tail.strength_clip) : '1')),
+                }
+                setAddedLoras((prev) => [...prev, newEntry])
+              }
+              return (
+                <div key={`chain-${cid}`} className="space-y-2">
+                  {showChainBadges && (
+                    <div className="flex items-center gap-1.5">
+                      <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium border ${colors.badge}`}>
+                        Chain {cid + 1}
+                      </span>
+                      <span className="text-[10px] text-muted-foreground">
+                        {chainNodes.length + addedForChain.length} LoRA{chainNodes.length + addedForChain.length === 1 ? '' : 's'}
+                      </span>
+                    </div>
+                  )}
+                  {chainNodes.map(renderOriginalRow)}
+                  {addedForChain.map((a) => renderAddedRow(a, colors))}
+                  <button
+                    type="button"
+                    onClick={addLora}
+                    className="text-[10px] text-blue-400 hover:text-blue-300 flex items-center gap-1"
+                  >
+                    <span className="text-sm font-bold leading-none">+</span> Add LoRA to {showChainBadges ? `chain ${cid + 1}` : 'chain'}
+                  </button>
+                </div>
+              )
+            })}
+          </CollapsibleSection>
+        )
+      })()}
+
+      {/* sgs-ui-gb4: Workflow Settings — preset-author-declared knobs not
+          already covered by an auto-detected panel. Hidden when no preset
+          is applied or when every declared knob overlaps with auto-detect. */}
+      {visibleWorkflowSettings.length > 0 && (
+        <CollapsibleSection
+          label="Workflow Settings"
+          badge={visibleWorkflowSettings.length > 1 ? `${visibleWorkflowSettings.length} knobs` : undefined}
+        >
+          {visibleWorkflowSettings.map((s) => {
+            const key = `${s.node_id}.${s.field}`
+            const raw = workflowSettingsOverrides[key]
+            const hasOverride = raw !== undefined && raw !== ''
+            // Pre-populate the input with the workflow JSON's current value
+            // when the user hasn't overridden yet, so the knob doesn't render
+            // blank for values the preset ships (e.g. wan-animate Replace
+            // Face's Mask Expansion = 150). Empty string means the workflow
+            // wires this from an upstream node — fall back to placeholder.
+            const defaultVal = workflowSettingDefaults[key] ?? ''
+            const display = hasOverride ? raw : defaultVal
+            return (
+              <div key={key} className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <Label className="text-xs">{s.label}</Label>
+                  {hasOverride && (
+                    <button
+                      type="button"
+                      onClick={() => resetWorkflowSettingsOverride(key)}
+                      title="Reset to workflow default"
+                      className="text-[10px] text-muted-foreground hover:text-foreground px-1"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+                {s.type === 'bool' ? (
+                  <input
+                    type="checkbox"
+                    aria-label={s.label}
+                    checked={hasOverride ? raw === 'true' : defaultVal === 'true'}
+                    onChange={(e) => setWorkflowSettingsOverride(key, e.target.checked ? 'true' : 'false')}
+                    className="size-4 accent-blue-600"
+                  />
+                ) : s.type === 'combo' ? (
+                  <Select
+                    value={display}
+                    onValueChange={(v) => setWorkflowSettingsOverride(key, v)}
+                  >
+                    <SelectTrigger className="h-7 text-xs">
+                      <SelectValue placeholder="Workflow default" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {(s.choices || []).map((c) => (
+                        <SelectItem key={c} value={c} className="text-xs">{c}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                ) : s.type === 'int' || s.type === 'float' ? (
+                  <Input
+                    type="number"
+                    value={display}
+                    onChange={(e) => setWorkflowSettingsOverride(key, e.target.value)}
+                    placeholder="Workflow default"
+                    min={s.min}
+                    max={s.max}
+                    step={s.step ?? (s.type === 'int' ? 1 : undefined)}
+                    className="h-7 text-xs"
+                  />
+                ) : (
+                  <Input
+                    value={display}
+                    onChange={(e) => setWorkflowSettingsOverride(key, e.target.value)}
+                    placeholder="Workflow default"
+                    className="h-7 text-xs"
+                  />
+                )}
+                {s.description && (
+                  <p className="text-[10px] text-muted-foreground">{s.description}</p>
+                )}
               </div>
             )
           })}
@@ -1934,7 +2730,7 @@ function ComfyGenBlock({
               {usesUpstream ? (
                 <div className="min-h-[60px] max-h-[120px] rounded-md border border-blue-500/20 bg-blue-500/5 px-3 py-2 overflow-y-auto">
                   <div className="flex items-center gap-1.5 mb-1">
-                    <svg className="w-3 h-3 text-blue-400 shrink-0" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5">
+                    <svg className="size-3 text-blue-400 shrink-0" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5">
                       <path d="M2 6h8M7 3l3 3-3 3" />
                     </svg>
                     <span className="text-[10px] text-blue-400 font-medium">
@@ -1956,6 +2752,7 @@ function ComfyGenBlock({
                     className="min-h-[60px] max-h-[120px] text-xs resize-y overflow-y-auto"
                   />
                   {/* Extra prompt textareas in automation mode */}
+                  {/* Prompt variants have no stable id; values can be empty/duplicate so index is the only viable key. */}
                   {automateEnabled && (autoText[key] || []).map((extraVal, idx) => (
                     <div key={idx} className="relative">
                       <Textarea
@@ -2031,10 +2828,12 @@ function ComfyGenBlock({
 
 export const blockDef: BlockDef = {
   type: 'comfyGen',
-  label: 'ComfyUI Gen',
-  description: 'Run ComfyUI workflows on RunPod serverless',
+  label: 'ComfyUI Gen (ComfyGen)',
+  description: 'Run ComfyUI workflows through ComfyGen',
   size: 'huge',
   canStart: true,
+  suggestedUpstream: ['promptWriter', 'i2vPromptWriter', 'uploadImageToTmpfiles'],
+  suggestedDownstream: ['imageViewer', 'videoViewer'],
   iterator: true,
   inputs: [
     { name: 'image', kind: PORT_IMAGE, required: false },
@@ -2057,6 +2856,13 @@ export const blockDef: BlockDef = {
   configKeys: [
     'workflow',
     'workflow_name',
+    // sgs-ui-10h: persist the preset dropdown's current selection + the
+    // recommendations snapshot so Restore from the Artifacts page rehydrates
+    // the dropdown ("wan-animate · Replace Face") and the lightbulb tooltip,
+    // not just the workflow JSON.
+    'selected_preset',
+    'preset_applied_updated_at',
+    'preset_recommendations',
     'load_nodes',
     'mappings',
     'ksamplers',
@@ -2070,6 +2876,11 @@ export const blockDef: BlockDef = {
     'frame_overrides',
     'ref_video',
     'ref_video_overrides',
+    // sgs-ui-gb4: preset.workflows[].settings — author-declared knobs +
+    // per-(preset, workflow) override values, so Restore rehydrates the
+    // Workflow Settings panel just like the other panels.
+    'workflow_settings',
+    'workflow_settings_overrides',
     'output_type',
     'lock_seed',
     'automate_enabled',

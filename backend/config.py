@@ -1,17 +1,191 @@
 from __future__ import annotations
 
 import os
+import shutil
+import sys
 from pathlib import Path
 
 APP_TITLE = "BlockFlow"
 ROOT_DIR = Path(__file__).resolve().parent.parent
-LOCAL_OUTPUT_DIR = ROOT_DIR / "output"
-LOCAL_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-FLOWS_DIR = ROOT_DIR / "flows"
-FLOWS_DIR.mkdir(parents=True, exist_ok=True)
-JOB_HISTORY_PATH = ROOT_DIR / "job_history.json"
-PROMPT_WRITER_SETTINGS_PATH = ROOT_DIR / "prompt_writer_settings.json"
-PROMPT_LIBRARY_PATH = ROOT_DIR / "prompt_library.json"
+
+
+# === sgs-ui-5ni: user data lives outside the running checkout =================
+#
+# Before sgs-ui-5ni every user-data file (prompt_library.json, run_history.db,
+# flows/, output/, …) was rooted at ROOT_DIR. Each git worktree got its own
+# isolated copy, and launching the app from a worktree silently swapped in
+# fresh empty state. Now resolved to a stable platform location and migrated
+# from the legacy ROOT_DIR layout on first launch.
+
+def resolve_user_data_dir() -> Path:
+    """Resolution order:
+      1. $BLOCKFLOW_DATA_DIR (explicit override; respected verbatim).
+      2. $BLOCKFLOW_HOME (portable product home; respected verbatim).
+      3. macOS:   ~/Library/Application Support/BlockFlow
+      3. Linux:   $XDG_DATA_HOME/blockflow if set, else ~/.local/share/blockflow
+      4. Windows: %LOCALAPPDATA%\\BlockFlow if set, else ~/AppData/Local/BlockFlow
+                  (LOCALAPPDATA is machine-local — right choice for a multi-GB
+                  SQLite DB; APPDATA would sync via Windows roaming profiles.)
+      5. Other:   ~/.blockflow (catch-all so worktrees don't fragment).
+    """
+    explicit = os.environ.get("BLOCKFLOW_DATA_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
+    home = os.environ.get("BLOCKFLOW_HOME")
+    if home:
+        return Path(home).expanduser()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "BlockFlow"
+    if sys.platform.startswith("linux"):
+        xdg = os.environ.get("XDG_DATA_HOME")
+        if xdg:
+            return Path(xdg) / "blockflow"
+        return Path.home() / ".local" / "share" / "blockflow"
+    if sys.platform == "win32" or sys.platform.startswith("cygwin"):
+        local_appdata = os.environ.get("LOCALAPPDATA")
+        if local_appdata:
+            return Path(local_appdata) / "BlockFlow"
+        return Path.home() / "AppData" / "Local" / "BlockFlow"
+    return Path.home() / ".blockflow"
+
+
+def ensure_directory(path: Path) -> Path:
+    """Create path, replacing a dangling symlink with a real directory.
+
+    Users can move output storage to external volumes. If that volume is
+    later unmounted, the configured output directory may be a dangling
+    symlink; Path.mkdir(exist_ok=True) raises FileExistsError in that case.
+    """
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except FileExistsError:
+        if path.is_symlink() and not path.exists():
+            print(f"[config] {path} is a dangling symlink; replacing with a local directory")
+            path.unlink()
+            path.mkdir(parents=True, exist_ok=True)
+        else:
+            raise
+    return path
+
+
+# Files that lived under ROOT_DIR before sgs-ui-5ni and must follow the user
+# across worktrees / checkouts. List comprehension keeps the migration loop
+# below in lockstep with the path constants below.
+_LEGACY_USER_FILES: tuple[str, ...] = (
+    "prompt_library.json",
+    "prompt_writer_settings.json",
+    "job_history.json",
+    "comfy_gen_info_cache.json",
+    "run_history.db",
+    "preset_manifest_cache.json",
+    "preset_install.log",
+)
+_LEGACY_USER_DIRS: tuple[str, ...] = (
+    "flows",
+    "output",
+)
+_MIGRATION_BREADCRUMB = ".migrated_from_root"
+
+
+def migrate_legacy_user_data(*, legacy_root: Path, user_data_dir: Path) -> None:
+    """One-shot migration from the pre-sgs-ui-5ni layout. Idempotent via a
+    breadcrumb file in the target dir.
+
+    Safety rules:
+      - Never clobber a target that already exists — the legacy file is left
+        on disk so the user can reconcile manually.
+      - The breadcrumb is written even when no legacy data was found, so
+        we don't re-scan ROOT_DIR forever on every launch.
+    """
+    user_data_dir.mkdir(parents=True, exist_ok=True)
+    breadcrumb = user_data_dir / _MIGRATION_BREADCRUMB
+    if breadcrumb.exists():
+        return
+
+    for name in _LEGACY_USER_FILES:
+        legacy = legacy_root / name
+        current = user_data_dir / name
+        if legacy.exists() and not current.exists():
+            shutil.move(str(legacy), str(current))
+
+    for name in _LEGACY_USER_DIRS:
+        legacy = legacy_root / name
+        current = user_data_dir / name
+        if not legacy.is_dir():
+            continue
+        if not current.exists():
+            shutil.move(str(legacy), str(current))
+            continue
+        # Target exists — merge legacy contents into it, never clobber.
+        # Important: a stub target (created by config.py's import-time mkdir
+        # plus subdirs added by custom_blocks on import) counts as "non-empty"
+        # but holds no real user data. Merging item-by-item is the right
+        # semantic: each legacy entry lands at target/<name> only when there's
+        # no existing entry there, so real user data is preserved either way.
+        for item in legacy.iterdir():
+            target_item = current / item.name
+            if target_item.exists():
+                continue  # conflict — leave legacy item alone
+            shutil.move(str(item), str(target_item))
+        # Best-effort cleanup of the now-(probably-)empty legacy dir.
+        try:
+            legacy.rmdir()
+        except OSError:
+            pass  # legacy still has conflicts in it — leave for owner
+
+    breadcrumb.write_text(
+        "sgs-ui-5ni one-shot migration marker — delete to re-run migration.\n",
+        encoding="utf-8",
+    )
+
+
+USER_DATA_DIR = resolve_user_data_dir()
+ensure_directory(USER_DATA_DIR)
+# Migration is NOT run at import time on purpose: pytest collection imports
+# backend.config and would otherwise trigger the side-effecting move against
+# the user's real ~/Library/Application Support/blockflow on first test run.
+# main.py calls migrate_legacy_user_data(...) once at process startup.
+
+LOCAL_OUTPUT_DIR = USER_DATA_DIR / "output"
+ensure_directory(LOCAL_OUTPUT_DIR)
+
+
+def resolve_local_output_dir(*, default: Path, store) -> Path:
+    """sgs-ui-se7: honor the Settings → App tab `output_dir` pref so the
+    user can park generated artifacts on a different volume (e.g. an
+    external SSD) without symlinking.
+
+    Returns the override only when it's an existing, writable directory.
+    Anything else — unset, empty string, missing path, file at that path,
+    read-only dir — silently falls back to the default and logs a warning.
+    The store is duck-typed to avoid a circular import (settings_store
+    imports config); callers pass `backend.settings_store` from main.py.
+    """
+    raw = store.get_app_pref("output_dir") if store is not None else None
+    if not raw:
+        return default
+    override = Path(raw).expanduser()
+    if not override.exists():
+        print(f"[config] output_dir override {override} does not exist; using default")
+        return default
+    if not override.is_dir():
+        print(f"[config] output_dir override {override} is not a directory; using default")
+        return default
+    if not os.access(override, os.W_OK):
+        print(f"[config] output_dir override {override} is not writable; using default")
+        return default
+    return override
+
+
+FLOWS_DIR = USER_DATA_DIR / "flows"
+ensure_directory(FLOWS_DIR)
+JOB_HISTORY_PATH = USER_DATA_DIR / "job_history.json"
+PROMPT_WRITER_SETTINGS_PATH = USER_DATA_DIR / "prompt_writer_settings.json"
+PROMPT_LIBRARY_PATH = USER_DATA_DIR / "prompt_library.json"
+RUN_HISTORY_DB_PATH = USER_DATA_DIR / "run_history.db"
+PRESET_MANIFEST_CACHE_PATH = USER_DATA_DIR / "preset_manifest_cache.json"
+RUNTIME_MANIFEST_CACHE_PATH = USER_DATA_DIR / "runtime_manifest_cache.json"
+PRESET_INSTALL_LOG_PATH = USER_DATA_DIR / "preset_install.log"
 
 
 def _load_env_file(path: Path) -> None:
@@ -66,7 +240,7 @@ No metadata, no tags""")
 DEFAULT_WRITER_MODEL = os.getenv("DEFAULT_WRITER_MODEL", "")
 DEFAULT_WRITER_TEMPERATURE = float(os.getenv("DEFAULT_WRITER_TEMPERATURE", "0.6"))
 DEFAULT_WRITER_MAX_TOKENS = int(os.getenv("DEFAULT_WRITER_MAX_TOKENS", "100000"))
-PROMPT_WRITER_FANOUT_MAX_VARIANTS = int(os.getenv("PROMPT_WRITER_FANOUT_MAX_VARIANTS", "8"))
+PROMPT_WRITER_FANOUT_MAX_VARIANTS = int(os.getenv("PROMPT_WRITER_FANOUT_MAX_VARIANTS", "48"))
 PROMPT_WRITER_FANOUT_MAX_PARALLEL = int(os.getenv("PROMPT_WRITER_FANOUT_MAX_PARALLEL", "4"))
 
 DEFAULT_WIDTH = int(os.getenv("DEFAULT_WIDTH", "832"))
@@ -76,9 +250,11 @@ DEFAULT_FPS = int(os.getenv("DEFAULT_FPS", "16"))
 DEFAULT_FIXED_SEED = int(os.getenv("DEFAULT_FIXED_SEED", "42"))
 DEFAULT_NEGATIVE_PROMPT = os.getenv("DEFAULT_NEGATIVE_PROMPT", "")
 
-DEFAULT_DANIELLA_LORA = os.getenv("DEFAULT_DANIELLA_LORA", "Daniella01_low_V2.safetensors")
-DEFAULT_DANIELLA_BRANCH = os.getenv("DEFAULT_DANIELLA_BRANCH", "low")
-DEFAULT_DANIELLA_STRENGTH = float(os.getenv("DEFAULT_DANIELLA_STRENGTH", "1.0"))
+# Named-LoRA defaults used by private blocks (generation, wan_22_image_to_video).
+# Public OSS build defaults are empty; private deployments supply via env.
+DEFAULT_NAMED_LORA = os.getenv("DEFAULT_NAMED_LORA", "")
+DEFAULT_NAMED_LORA_BRANCH = os.getenv("DEFAULT_NAMED_LORA_BRANCH", "low")
+DEFAULT_NAMED_LORA_STRENGTH = float(os.getenv("DEFAULT_NAMED_LORA_STRENGTH", "1.0"))
 
 POLL_INTERVAL_SEC = float(os.getenv("RUNPOD_POLL_INTERVAL_SEC", "4"))
 POLL_TIMEOUT_SEC = int(os.getenv("RUNPOD_POLL_TIMEOUT_SEC", "2400"))
@@ -103,7 +279,7 @@ Z_IMAGE_LORA_SSH_CONNECT_TIMEOUT_SEC = int(
 Z_IMAGE_LORA_LIST_CACHE_TTL_SEC = int(os.getenv("Z_IMAGE_LORA_LIST_CACHE_TTL_SEC", str(LORA_LIST_CACHE_TTL_SEC)))
 QWEN_IMAGE_ALWAYS_ON_LORA = os.getenv("QWEN_IMAGE_ALWAYS_ON_LORA", "Qwen-Image-Lightning-8steps-V1.0.safetensors").strip()
 
-COMFY_GEN_INFO_CACHE_PATH = ROOT_DIR / "comfy_gen_info_cache.json"
+COMFY_GEN_INFO_CACHE_PATH = USER_DATA_DIR / "comfy_gen_info_cache.json"
 
 ADVANCED_MODE = os.getenv("SGS_ADVANCED", "").strip().lower() in ("1", "true", "yes")
 
