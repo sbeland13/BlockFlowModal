@@ -191,6 +191,16 @@ def sweep_once(*, now: datetime | None = None) -> SweepReport:
     return report
 
 
+def _is_missing_runpod_config_only(report: SweepReport) -> bool:
+    return (
+        not report.deleted
+        and not report.skipped
+        and len(report.errors) == 1
+        and report.errors[0].get("scope") == "config"
+        and "runpod_api_key not configured" in str(report.errors[0].get("error") or "")
+    )
+
+
 def sweeper_loop(
     *,
     interval_sec: int = SWEEP_INTERVAL_SEC,
@@ -208,7 +218,7 @@ def sweeper_loop(
                     f"{d['pod_id']}({d['reason']})" for d in report.deleted
                 )
                 print(f"[installer-pod-sweeper] deleted {len(report.deleted)} pod(s): {names}")
-            if report.errors:
+            if report.errors and not _is_missing_runpod_config_only(report):
                 print(f"[installer-pod-sweeper] errors: {report.errors}")
         except Exception as exc:
             print(f"[installer-pod-sweeper] iteration crashed: {exc}")

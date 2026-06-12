@@ -768,6 +768,25 @@ def _recompute_bytes_done() -> None:
     _install_state["bytes_done"] = int(acc)
 
 
+def _extract_comfy_gen_stdout_error(stdout_text: str) -> str | None:
+    """Extract structured comfy-gen error JSON from stdout, if present."""
+    for line in stdout_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("ok") is False or str(data.get("status") or "").lower() == "error":
+            err = data.get("error") or data.get("error_message") or data.get("message")
+            if err:
+                return str(err)
+    return None
+
+
 
 
 def _run_gpu_install_subprocess(
@@ -884,8 +903,13 @@ def _run_gpu_install_subprocess(
             return
 
         if rc != 0:
-            err = ("".join(stderr_tail).strip()
-                   or "comfy-gen download failed with no stderr output")
+            stdout_text = "".join(stdout_chunks).strip()
+            err = (
+                _extract_comfy_gen_stdout_error(stdout_text)
+                or "".join(stderr_tail).strip()
+                or stdout_text
+                or "comfy-gen download failed with no output"
+            )
             _install_state.update({
                 "state": "error",
                 "completed_at": _now_iso(),
@@ -1317,8 +1341,6 @@ def install_preset(body: InstallBody, mode: str = "cpu") -> JSONResponse:
     if mode not in ("cpu", "gpu"):
         raise HTTPException(status_code=400, detail=f"invalid mode '{mode}' — must be 'cpu' or 'gpu'")
     api_key = settings_store.get_credential("runpod_api_key")
-    if not api_key:
-        raise HTTPException(status_code=400, detail="runpod_api_key not configured in Settings")
 
     ep = settings_store.get_endpoint("comfygen")
     if ep is None or not ep.get("endpoint_id"):
@@ -1326,6 +1348,14 @@ def install_preset(body: InstallBody, mode: str = "cpu") -> JSONResponse:
             status_code=400,
             detail="no ComfyGen endpoint configured — set one up via Settings → Endpoints first",
         )
+    runpod_managed_endpoint = bool(ep.get("template_id") or ep.get("template_name"))
+    install_mode = mode
+    if install_mode == "cpu" and (not api_key or not runpod_managed_endpoint):
+        # The CPU installer path is still the legacy RunPod installer-pod
+        # orchestration in ComfyGen. Modal-backed ComfyGen installs use the
+        # direct download path, which shells out to `comfy-gen download` and
+        # targets the configured Modal app.
+        install_mode = "gpu"
 
     entry = _find_manifest_entry(body.preset_id)
     if entry is None:
@@ -1346,9 +1376,19 @@ def install_preset(body: InstallBody, mode: str = "cpu") -> JSONResponse:
     # Resolve which network volume the endpoint writes to. install-preset
     # requires --volume-id; we derive it from the endpoint config rather
     # than asking the user to type it again.
-    if ep.get("volume_id"):
+    if install_mode == "gpu":
+        volume_id = str(ep.get("volume_id") or "")
+    elif ep.get("volume_id"):
         volume_id = ep["volume_id"]
     else:
+        if not api_key:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "runpod_api_key not configured in Settings and no ComfyGen volume_id is stored; "
+                    "attach the Modal app with its volume name or configure RunPod credentials"
+                ),
+            )
         # Fall back to the REST API — older endpoints persisted without
         # volume_id in Settings.
         try:
@@ -1415,7 +1455,7 @@ def install_preset(body: InstallBody, mode: str = "cpu") -> JSONResponse:
             # sgs-ui-5k7: UI milestone. CPU mode begins at pod_spawn (we
             # haven't shelled out to comfy-gen yet); GPU mode skips pod
             # spawn entirely so it begins at download.
-            "phase": "download" if mode == "gpu" else "pod_spawn",
+            "phase": "download" if install_mode == "gpu" else "pod_spawn",
         })
 
     # sgs-ui-8ef: UI + every other reader (wizard_routes, settings_validators,
@@ -1426,7 +1466,7 @@ def install_preset(body: InstallBody, mode: str = "cpu") -> JSONResponse:
 
     def _runner() -> None:
         _install_state["state"] = "running"
-        if mode == "gpu":
+        if install_mode == "gpu":
             _run_gpu_install_subprocess(
                 preset_id=body.preset_id,
                 version=preset.get("comfygen_min_version", "0.0.0"),

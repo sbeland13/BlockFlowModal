@@ -102,6 +102,8 @@ def settings_subprocess_env(
         endpoint_id=resolved_endpoint_id,
         endpoint=ep,
     ))
+    if not runpod_key:
+        cfg.pop("runpod_api_key", None)
     env = os.environ.copy()
     for key, value in (extra_env or {}).items():
         if value:

@@ -292,6 +292,23 @@ def test_sweeper_loop_swallows_exceptions_and_continues(mocker, monkeypatch):
     assert calls["n"] == 2  # crash + recovery
 
 
+def test_sweeper_loop_suppresses_missing_runpod_config_noise(monkeypatch, capsys):
+    """Modal-only setups should not print a RunPod config error every sweep."""
+    stop = threading.Event()
+
+    def _missing_config_report(*_a, **_kw):
+        stop.set()
+        report = installer_pod_sweeper.SweepReport(scanned_at=datetime.now(timezone.utc))
+        report.errors.append({"scope": "config", "error": "runpod_api_key not configured"})
+        return report
+
+    monkeypatch.setattr(installer_pod_sweeper, "sweep_once", _missing_config_report)
+
+    installer_pod_sweeper.sweeper_loop(interval_sec=0, stop_event=stop)
+
+    assert "runpod_api_key not configured" not in capsys.readouterr().out
+
+
 # === Task 4: on-completion DELETE ===========================================
 
 def test_delete_pod_post_install_idempotent_no_apikey(db_isolated):

@@ -947,6 +947,92 @@ def test_install_uses_volume_id_from_endpoint_settings_when_present(client, mock
     assert "vol_test" in args
 
 
+def test_install_allows_modal_endpoint_without_runpod_key(client, mocker):
+    """Modal-backed ComfyGen installs should not require RunPod credentials.
+
+    The endpoint row already carries the Modal app name and volume name; the
+    ComfyGen subprocess receives Modal auth through env/config.
+    """
+    settings_store.delete_credential("runpod_api_key")
+    settings_store.set_credential("modal_token_id", "ak_modal")
+    settings_store.set_credential("modal_token_secret", "as_modal")
+    settings_store.set_endpoint(
+        "comfygen",
+        endpoint_id="comfy-modal",
+        volume_id="modal-volume",
+    )
+
+    preset = _full_preset(n_models=1)
+    _mock_registry_fetches(mocker, preset)
+    proc = _make_proc(
+        stdout=_events_to_stdout([
+            {"type": "install_done", "ok": True, "files": 1, "elapsed_sec": 1},
+        ]),
+        returncode=0,
+    )
+    captured: dict[str, object] = {}
+
+    def fake_popen(args, **kwargs):
+        captured["args"] = args
+        captured["env"] = kwargs["env"]
+        captured["cfg"] = json.loads(
+            (Path(kwargs["env"]["HOME"]) / ".comfy-gen" / "config.json").read_text(encoding="utf-8")
+        )
+        return proc
+
+    mocker.patch.object(preset_routes.subprocess, "Popen", side_effect=fake_popen)
+    rest_spy = mocker.patch.object(runpod_api, "_rest_get")
+
+    r = client.post("/api/presets/install", json={"preset_id": preset["id"]})
+
+    assert r.status_code == 202, r.json()
+    _wait_for_install_state("completed", "error", "cancelled")
+
+    assert preset_routes._install_state["state"] == "completed"
+    rest_spy.assert_not_called()
+    args = captured["args"]
+    assert args[1] == "download"
+    assert "--endpoint-id" in args and "comfy-modal" in args
+    assert "--volume-id" not in args
+    env = captured["env"]
+    assert "RUNPOD_API_KEY" not in env
+    assert env["MODAL_TOKEN_ID"] == "ak_modal"
+    assert env["MODAL_TOKEN_SECRET"] == "as_modal"
+    cfg = captured["cfg"]
+    assert "runpod_api_key" not in cfg
+    assert cfg["endpoint_id"] == "comfy-modal"
+    assert cfg["modal_app_name"] == "comfy-modal"
+    assert cfg["modal_volume_name"] == "modal-volume"
+
+
+def test_install_modal_endpoint_prefers_download_even_when_runpod_key_exists(client, mocker):
+    """A saved RunPod key should not force the legacy installer for Modal apps."""
+    settings_store.set_endpoint(
+        "comfygen",
+        endpoint_id="comfy-modal",
+        volume_id="modal-volume",
+    )
+
+    preset = _full_preset(n_models=1)
+    _mock_registry_fetches(mocker, preset)
+    proc = _make_proc(
+        stdout=_events_to_stdout([
+            {"type": "install_done", "ok": True, "files": 1, "elapsed_sec": 1},
+        ]),
+        returncode=0,
+    )
+    popen = mocker.patch.object(preset_routes.subprocess, "Popen", return_value=proc)
+
+    r = client.post("/api/presets/install", json={"preset_id": preset["id"]})
+
+    assert r.status_code == 202, r.json()
+    _wait_for_install_state("completed", "error", "cancelled")
+    args = popen.call_args.args[0]
+    assert args[1] == "download"
+    assert "--endpoint-id" in args and "comfy-modal" in args
+    assert "--volume-id" not in args
+
+
 def test_resolve_volume_for_endpoint_picks_networkVolumeId(monkeypatch):
     """When Settings lacks volume_id, the resolver queries the endpoint and
     extracts networkVolumeId. Result is cached."""
@@ -1246,3 +1332,28 @@ def test_install_mode_gpu_failure_surfaces_stderr(client, mocker):
     assert s["state"] == "error"
     assert "502" in s["error"]
     assert settings_store.get_installed_preset(preset["id"]) is None
+
+
+def test_install_mode_gpu_failure_surfaces_stdout_json_error(client, mocker):
+    """Modal submit failures are JSON on stdout; surface that, not just stderr."""
+    preset = _full_preset(n_models=1)
+    _mock_registry_fetches(mocker, preset)
+    proc = _make_proc(
+        stdout=(
+            '{"status": "error", "error": "Could not submit to Modal app '
+            '\'ep-test-123\'. Run \'comfy-gen init\' to deploy it."}\n'
+        ),
+        stderr="Submitting Modal download job (1 file(s))...\n",
+        returncode=1,
+    )
+    mocker.patch.object(preset_routes.subprocess, "Popen", return_value=proc)
+
+    r = client.post(
+        "/api/presets/install?mode=gpu",
+        json={"preset_id": preset["id"]},
+    )
+
+    assert r.status_code == 202
+    _wait_for_install_state("completed", "error", "cancelled")
+    assert preset_routes._install_state["state"] == "error"
+    assert "Could not submit to Modal app 'ep-test-123'" in preset_routes._install_state["error"]
