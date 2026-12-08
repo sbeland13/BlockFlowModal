@@ -34,6 +34,7 @@ import {
   type InstalledPresetSummary,
   type WorkflowSetting,
 } from '@/lib/settings/client'
+import { CollapsibleSection } from '@/components/pipeline/collapsible-section'
 import { PresetRecommendationsTooltip } from '@/components/pipeline/preset-recommendations-tooltip'
 import { SourceModeControl } from '@/components/pipeline/source-mode-control'
 import {
@@ -57,7 +58,15 @@ import {
   buildOverrides as buildOverridesPure,
   computeAutomationAxes as computeAxesPure,
   cartesianProduct,
+  resolveMoeSteps,
+  isVisibleSampler,
+  buildMoeOwnedSets,
+  buildMoeInferenceSettings,
+  buildResourceMeta,
   type AutomationAxis,
+  type MoePairInfo,
+  type MoeOverride,
+  type PowerLoraEntry,
 } from '@/lib/comfygen-overrides'
 import { usePipeline } from '@/lib/pipeline/pipeline-context'
 import { findBlockById, findBlockInTree } from '@/lib/pipeline/tree-utils'
@@ -105,6 +114,12 @@ interface KSamplerInfo {
   sampler_name?: string
   scheduler?: string
   override_map?: Record<string, string>
+  // sgs-ui-8zu: present only on ClownsharKSampler_Beta entries — curated
+  // RES4LYF sampler/scheduler enums attached by the backend. Absence ⇒ the
+  // frontend falls back to the global availableSamplers/availableSchedulers
+  // cache (no class_type switch; presence of the field is the discriminator).
+  sampler_options?: string[]
+  scheduler_options?: string[]
 }
 
 interface TextOverrideInfo {
@@ -113,6 +128,13 @@ interface TextOverrideInfo {
   current_value: string
   label: string
   field_name?: string
+}
+
+// sgs-ui-lix0: a value surfaced from a node tagged `<title>_ComfyGen`. Shaped as
+// a WorkflowSetting (so it reuses the settings panel + merge plumbing) plus the
+// node's current literal value for pre-populating the input.
+interface ComfygenOverrideInfo extends WorkflowSetting {
+  current_value: number | string
 }
 
 interface ResolutionNodeInfo {
@@ -167,6 +189,10 @@ interface LoraNodeInfo {
   strength_model?: number
   strength_clip?: number
   chain_id?: number
+  // Power Lora Loader (rgthree) fields (sgs-ui-67rq)
+  lora_key?: string
+  on?: boolean
+  is_power?: boolean
 }
 
 interface LoraOverride {
@@ -183,6 +209,28 @@ interface AddedLora {
   lora_name: string
   strength_model: string
   strength_clip: string
+}
+
+/**
+ * Base model loaders (UNETLoader/CheckpointLoader/...) usable as seed anchors
+ * for the first added LoRA when a workflow has no LoRA loader of its own: a node
+ * consumed via some other node's `model` input that has no `model` input itself.
+ * Mirrors the backend's _find_model_root_anchors. Returns node_id -> class_type.
+ */
+export function findModelRootIds(workflow: unknown): Map<string, string> {
+  const roots = new Map<string, string>()
+  if (!workflow || typeof workflow !== 'object') return roots
+  const nodes = workflow as Record<string, { class_type?: string; inputs?: Record<string, unknown> }>
+  for (const node of Object.values(nodes)) {
+    const m = node?.inputs?.model
+    if (!Array.isArray(m) || m.length < 2) continue
+    const srcId = String(m[0])
+    const src = nodes[srcId]
+    if (!src || typeof src !== 'object') continue
+    if (src.inputs && 'model' in src.inputs) continue
+    if (!roots.has(srcId)) roots.set(srcId, src.class_type ?? '')
+  }
+  return roots
 }
 
 const CHAIN_COLORS = [
@@ -369,6 +417,7 @@ function AutoSliderInput({
   max = 2,
   step = 0.05,
   label,
+  compact = false,
 }: {
   value: string
   onChange: (v: string) => void
@@ -379,6 +428,9 @@ function AutoSliderInput({
   max?: number
   step?: number
   label: string
+  // compact: drop the label gutter and render slider+value on one inline line
+  // (for the single-line LoRA rows). Automate badges still wrap below.
+  compact?: boolean
 }) {
   const numVal = value === '' ? 1 : parseFloat(value)
   const safeVal = isNaN(numVal) ? 1 : Math.min(max, Math.max(min, numVal))
@@ -390,8 +442,8 @@ function AutoSliderInput({
 
   return (
     <div className="space-y-1">
-      <div className="flex items-center gap-2">
-        <span className="text-[10px] text-muted-foreground w-8 shrink-0">{label}</span>
+      <div className="flex items-center gap-1.5">
+        {!compact && <span className="text-[10px] text-muted-foreground w-8 shrink-0">{label}</span>}
         <Slider
           min={min}
           max={max}
@@ -399,14 +451,15 @@ function AutoSliderInput({
           value={[safeVal]}
           onValueChange={([v]) => onChange(v.toFixed(2))}
           className="flex-1"
+          aria-label={label}
         />
-        <span className="text-[10px] text-muted-foreground w-8 text-right tabular-nums">{safeVal.toFixed(2)}</span>
+        <span className="text-[10px] text-muted-foreground w-9 text-right tabular-nums">{safeVal.toFixed(2)}</span>
         {automateEnabled && (
           <button type="button" className="text-amber-400 hover:text-amber-300 text-sm font-bold shrink-0" onClick={addValue}>+</button>
         )}
       </div>
       {automateEnabled && multiValues.length > 0 && (
-        <div className="flex flex-wrap gap-1 pl-10">
+        <div className={`flex flex-wrap gap-1 ${compact ? '' : 'pl-10'}`}>
           {multiValues.map((v) => (
             <Badge key={v} variant="secondary" className="text-[10px] px-1.5 py-0 gap-0.5 cursor-pointer hover:bg-destructive/20" onClick={() => onMultiChange(multiValues.filter((x) => x !== v))}>
               {v} <span className="text-muted-foreground/60">x</span>
@@ -414,56 +467,6 @@ function AutoSliderInput({
           ))}
         </div>
       )}
-    </div>
-  )
-}
-
-/* ---- Collapsible section ---- */
-
-function CollapsibleSection({
-  label,
-  badge,
-  defaultOpen = false,
-  children,
-  trailing,
-}: {
-  label: string
-  badge?: string
-  defaultOpen?: boolean
-  children: React.ReactNode
-  trailing?: React.ReactNode
-}) {
-  const [open, setOpen] = useState(defaultOpen)
-  return (
-    <div className="space-y-1.5">
-      <div className="flex items-center gap-1.5 w-full">
-        <button
-          type="button"
-          onClick={() => setOpen(!open)}
-          className="flex items-center gap-1.5 text-left"
-        >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            width="10"
-            height="10"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            className={`text-muted-foreground transition-transform ${open ? 'rotate-90' : ''}`}
-          >
-            <path d="m9 18 6-6-6-6" />
-          </svg>
-          <span className="text-xs font-medium">{label}</span>
-          {badge && (
-            <span className="text-[10px] text-muted-foreground font-normal">{badge}</span>
-          )}
-        </button>
-        {trailing && <span className="ml-auto">{trailing}</span>}
-      </div>
-      {open && <div className="pl-3.5 space-y-2">{children}</div>}
     </div>
   )
 }
@@ -522,7 +525,7 @@ function ComfyGenBlock({
   setOutputHint,
   setHeaderActions,
 }: BlockComponentProps) {
-  const { pipeline, addBlock, resetRuntimeFromBlock } = usePipeline()
+  const { pipeline, addBlock, resetRuntimeFromBlock, getUpstreamProducerValues } = usePipeline()
 
   // Endpoint ID resolution (sgs-ui-wisp-las.1 follow-up):
   //   1. localStorage override (user typed something into the field) wins
@@ -616,6 +619,15 @@ function ComfyGenBlock({
   const [presetApplyError, setPresetApplyError] = useState('')
   const [ksamplers, setKsamplers] = useSessionState<KSamplerInfo[]>(`block_${blockId}_ksamplers`, [])
   const [ksamplerOverrides, setKsamplerOverrides] = useSessionState<Record<string, KSamplerOverride>>(`block_${blockId}_ksampler_overrides`, {})
+  // sgs-ui-8zu: detected MoE sampler pairs (KSamplerAdvanced / ClownsharKSampler_Beta).
+  // The MoE panel owns one Total Steps + one Split per pair; edits are stored raw
+  // (MoeOverride strings) keyed by the pair's high_node_id and resolved via
+  // resolveMoeSteps so clamping/defaults live in one place (the lib).
+  const [moePairs, setMoePairs] = useSessionState<MoePairInfo[]>(`block_${blockId}_moe_pairs`, [])
+  const [moeOverrides, setMoeOverrides] = useSessionState<Record<string, MoeOverride>>(`block_${blockId}_moe_overrides`, {})
+  // Per-chain expand/collapse for the LoRAs panel (UI-only). Undefined = use the
+  // dense default (collapse all but the first chain when the panel is long).
+  const [expandedChains, setExpandedChains] = useSessionState<Record<number, boolean>>(`block_${blockId}_lora_chains_expanded`, {})
   const [textOverrides, setTextOverrides] = useSessionState<TextOverrideInfo[]>(`block_${blockId}_text_overrides`, [])
   const [textValues, setTextValues] = useSessionState<Record<string, string>>(`block_${blockId}_text_values`, {})
   const [resolutionNodes, setResolutionNodes] = useSessionState<ResolutionNodeInfo[]>(`block_${blockId}_resolution_nodes`, [])
@@ -627,6 +639,10 @@ function ComfyGenBlock({
   const [loraNodes, setLoraNodes] = useSessionState<LoraNodeInfo[]>(`block_${blockId}_lora_nodes`, [])
   const [loraOverrides, setLoraOverrides] = useSessionState<Record<string, LoraOverride>>(`block_${blockId}_lora_overrides`, {})
   const [addedLoras, setAddedLoras] = useSessionState<AddedLora[]>(`block_${blockId}_added_loras`, [])
+  // sgs-ui-67rq: Power Lora Loader (rgthree) overrides — keyed by `${node_id}::${lora_key}`.
+  // Power rows cannot use the --override CLI path (first-dot split), so edits are collected
+  // here and submitted as the power_lora_overrides run-body field for direct workflow mutation.
+  const [powerLoraOverrides, setPowerLoraOverrides] = useSessionState<Record<string, PowerLoraEntry>>(`block_${blockId}_power_lora_overrides`, {})
   // sgs-ui-gb4: preset.workflows[].settings — author-declared knobs surfaced
   // as a flat 'Workflow Settings' panel. The declarations stay in session
   // state so re-mounts don't need to refetch the preset detail; the override
@@ -638,6 +654,11 @@ function ComfyGenBlock({
   // mount-time re-parse to drop suppressed nodes from all 7 detection arrays.
   const [hiddenNodes, setHiddenNodes] = useSessionState<string[]>(`block_${blockId}_hidden_nodes`, [])
   const [workflowSettingsOverridesByScope, setWorkflowSettingsOverridesByScope] = useSessionState<Record<string, Record<string, string>>>(`block_${blockId}_workflow_settings_overrides`, {})
+  // sgs-ui-lix0: values surfaced from `_ComfyGen`-tagged nodes (detected by the
+  // backend) + the user's edits keyed `<node_id>.<field>`. Rendered in their own
+  // "Workflow-Specific Overrides" section and applied via mergeSettingsOverrides.
+  const [comfygenOverrides, setComfygenOverrides] = useSessionState<ComfygenOverrideInfo[]>(`block_${blockId}_comfygen_overrides`, [])
+  const [comfygenOverrideValues, setComfygenOverrideValues] = useSessionState<Record<string, string>>(`block_${blockId}_comfygen_override_values`, {})
   const [availableLoras, setAvailableLoras] = useState<string[]>([])
   const [availableSamplers, setAvailableSamplers] = useState<string[]>([])
   const [availableSchedulers, setAvailableSchedulers] = useState<string[]>([])
@@ -669,6 +690,11 @@ function ComfyGenBlock({
 
   // Track which text fields use upstream text (keyed by "nodeId.inputName")
   const [textUpstreamFlags, setTextUpstreamFlags] = useSessionState<Record<string, boolean>>(`block_${blockId}_text_upstream`, {})
+  // Per-field upstream prompt source (which writer feeds this segment), keyed by
+  // "nodeId.inputName" → producer blockId. Unset fields default to the closest
+  // upstream writer, mirroring pipeline resolveInput. Distinct from the single
+  // block.sources['prompt']: each segment routes independently.
+  const [textFieldSource, setTextFieldSource] = useSessionState<Record<string, string>>(`block_${blockId}_text_field_source`, {})
 
   const selectedPresetRootId = useMemo(
     () => selectedPresetId ? parsePresetSelection(selectedPresetId).presetId : '',
@@ -688,13 +714,19 @@ function ComfyGenBlock({
 
   const automationAxes = useMemo(() => {
     if (!automateEnabled) return []
-    return computeAxesPure({ ksamplers, ksamplerOverrides, loraNodes, loraOverrides, autoNumeric, autoSelect, autoText, textOverrides, textValues, textUpstreamFlags })
-  }, [automateEnabled, ksamplers, ksamplerOverrides, loraNodes, loraOverrides, autoNumeric, autoSelect, autoText, textOverrides, textValues, textUpstreamFlags])
+    return computeAxesPure({ ksamplers, ksamplerOverrides, loraNodes, loraOverrides, autoNumeric, autoSelect, autoText, textOverrides, textValues, textUpstreamFlags, moePairs })
+  }, [automateEnabled, ksamplers, ksamplerOverrides, loraNodes, loraOverrides, autoNumeric, autoSelect, autoText, textOverrides, textValues, textUpstreamFlags, moePairs])
 
   const combinationCount = useMemo(() => {
     if (automationAxes.length === 0) return 1
     return automationAxes.reduce((acc, a) => acc * a.values.length, 1)
   }, [automationAxes])
+
+  // sgs-ui-8zu: node IDs (high + low) owned by a MoE pair. Used by the
+  // isVisibleSampler predicate (a MoE-owned sampler renders/submits even past
+  // the first-3 cap) and to hide the per-sampler `steps` input (the MoE panel
+  // owns it). Built once from the lib so the set logic stays single-sourced.
+  const moeOwnedNodeIds = useMemo(() => buildMoeOwnedSets(moePairs).moeOwnedNodeIds, [moePairs])
 
   const applyCacheData = useCallback((d: { samplers?: string[]; schedulers?: string[]; loras?: string[]; fetched_at?: number }) => {
     if (Array.isArray(d.samplers)) setAvailableSamplers(d.samplers)
@@ -898,9 +930,37 @@ function ComfyGenBlock({
     })
   }, [promptBinding?.sourceOptions, pipeline.blocks])
   const hasUpstreamPrompt = promptSourceOptions.some((o) => o.value !== MANUAL_SOURCE)
-  const upstreamPromptText = typeof inputs.prompt === 'string' ? inputs.prompt.trim()
-    : Array.isArray(inputs.prompt) ? (inputs.prompt as string[]).filter(Boolean).join('\n\n')
-    : ''
+  // sgs-ui-ee0/o02o: each upstream-bound segment field selects its writer
+  // independently via textFieldSource (keyed per field), so two segments can
+  // pull from two different writers. The dropdown exposes each writer (its
+  // blockId) as a distinct option.
+  const upstreamPromptOptions = useMemo(
+    () => promptSourceOptions.filter((o) => o.value !== MANUAL_SOURCE),
+    [promptSourceOptions],
+  )
+
+  // Each segment can pull from a different writer, but the resolved inputs.prompt
+  // drops which writer produced which text. getUpstreamProducerValues tags the
+  // values by blockId so a per-field source can resolve its own writer's text.
+  const promptTextByBlockId = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const p of getUpstreamProducerValues(blockId, PORT_TEXT)) {
+      if (!upstreamPromptOptions.some((o) => o.value === p.blockId)) continue
+      const text = typeof p.value === 'string' ? p.value
+        : Array.isArray(p.value) ? (p.value as string[]).filter((v) => typeof v === 'string')[0] ?? ''
+        : ''
+      map.set(p.blockId, text.trim())
+    }
+    return map
+  }, [getUpstreamProducerValues, blockId, upstreamPromptOptions])
+
+  // Resolve a field's chosen writer: explicit per-field source if valid, else the
+  // closest writer (last producer) — same default as pipeline resolveInput.
+  const resolveFieldSourceValue = useCallback((key: string): string | undefined => {
+    const explicit = textFieldSource[key]
+    if (explicit && upstreamPromptOptions.some((o) => o.value === explicit)) return explicit
+    return upstreamPromptOptions[upstreamPromptOptions.length - 1]?.value
+  }, [textFieldSource, upstreamPromptOptions])
 
   // Find this block's index in the trunk
   const getMyIndex = useCallback((): number => {
@@ -1020,8 +1080,41 @@ function ComfyGenBlock({
           return next
         })
 
+        // sgs-ui-8zu: MoE pairs. Drop any pair whose high OR low node is hidden
+        // (a pair can't be partially driven). Seed empty MoeOverrides (raw
+        // strings) keyed by high_node_id; resolveMoeSteps applies detected
+        // defaults when the strings are empty.
+        const detectedMoePairs = ((data.moe_pairs || []) as MoePairInfo[])
+          .filter((mp) => !hidden.has(mp.high_node_id) && !hidden.has(mp.low_node_id))
+        setMoePairs(detectedMoePairs)
+        setMoeOverrides((prev) => {
+          const next: Record<string, MoeOverride> = {}
+          for (const mp of detectedMoePairs) {
+            next[mp.high_node_id] = preserve && prev[mp.high_node_id]
+              ? prev[mp.high_node_id]
+              : { total: '', split: '' }
+          }
+          return next
+        })
+
         const detectedTextOverrides = dropHidden((data.text_overrides || []) as TextOverrideInfo[], hidden)
         setTextOverrides(detectedTextOverrides)
+
+        // sgs-ui-lix0: values from `_ComfyGen`-tagged nodes.
+        const detectedComfygen = dropHidden((data.comfygen_overrides || []) as ComfygenOverrideInfo[], hidden)
+        setComfygenOverrides(detectedComfygen)
+        // Re-seed user edits like every other override map: drop keys not in the
+        // fresh detection, and on a workflow switch (preserve=false) drop ALL
+        // edits so a stale value can't leak onto a reused node id in the new
+        // workflow (e.g. node "5".value carrying over from a different knob).
+        setComfygenOverrideValues((prev) => {
+          const next: Record<string, string> = {}
+          for (const o of detectedComfygen) {
+            const key = `${o.node_id}.${o.field}`
+            if (preserve && prev[key] !== undefined) next[key] = prev[key]
+          }
+          return next
+        })
         setTextValues((prev) => {
           const next: Record<string, string> = {}
           for (const to of detectedTextOverrides) {
@@ -1083,9 +1176,12 @@ function ComfyGenBlock({
           }
           return next
         })
-        // Drop any added LoRAs whose anchor node no longer exists in the reloaded workflow
+        // Drop any added LoRAs whose anchor node no longer exists in the reloaded
+        // workflow. A valid anchor is a detected LoRA node OR a base model loader
+        // (the seed anchor for no-LoRA workflows).
         const detectedIds = new Set(detectedLoras.map((ln) => ln.node_id))
-        setAddedLoras((prev) => prev.filter((a) => detectedIds.has(a.chain_anchor)))
+        const modelRootIds = findModelRootIds(workflow)
+        setAddedLoras((prev) => prev.filter((a) => detectedIds.has(a.chain_anchor) || modelRootIds.has(a.chain_anchor)))
 
         const otype = (data.output_type as string) || 'unknown'
         setOutputType(otype)
@@ -1108,6 +1204,8 @@ function ComfyGenBlock({
       setNodeMappings([])
       setKsamplers([])
       setKsamplerOverrides({})
+      setMoePairs([])
+      setMoeOverrides({})
       setTextOverrides([])
       setTextValues({})
       setResolutionNodes([])
@@ -1119,6 +1217,8 @@ function ComfyGenBlock({
       setLoraNodes([])
       setLoraOverrides({})
       setAddedLoras([])
+      setComfygenOverrides([])
+      setComfygenOverrideValues({})
       setOutputType('')
       setOutputHint?.('')
       return ''
@@ -1163,8 +1263,35 @@ function ComfyGenBlock({
           return merged
         })
 
+        // sgs-ui-8zu: refresh MoE pairs from latest backend detection; preserve
+        // any existing raw override strings for pairs that still exist.
+        const detectedMoePairs = ((data.moe_pairs || []) as MoePairInfo[])
+          .filter((mp) => !hidden.has(mp.high_node_id) && !hidden.has(mp.low_node_id))
+        setMoePairs(detectedMoePairs)
+        setMoeOverrides((prev) => {
+          const merged: Record<string, MoeOverride> = {}
+          for (const mp of detectedMoePairs) {
+            merged[mp.high_node_id] = prev[mp.high_node_id] ?? { total: '', split: '' }
+          }
+          return merged
+        })
+
         const detectedTextOverrides = dropHidden((data.text_overrides || []) as TextOverrideInfo[], hidden)
         setTextOverrides(detectedTextOverrides)
+
+        // sgs-ui-lix0: values from `_ComfyGen`-tagged nodes. Mount re-parse
+        // preserves edits (like the other override maps here) but prunes keys
+        // that the latest detection no longer surfaces.
+        const detectedComfygen = dropHidden((data.comfygen_overrides || []) as ComfygenOverrideInfo[], hidden)
+        setComfygenOverrides(detectedComfygen)
+        setComfygenOverrideValues((prev) => {
+          const next: Record<string, string> = {}
+          for (const o of detectedComfygen) {
+            const key = `${o.node_id}.${o.field}`
+            if (prev[key] !== undefined) next[key] = prev[key]
+          }
+          return next
+        })
 
         const detectedResNodes = dropHidden((data.resolution_nodes || []) as ResolutionNodeInfo[], hidden)
         setResolutionNodes(detectedResNodes)
@@ -1218,7 +1345,8 @@ function ComfyGenBlock({
           return merged
         })
         const detectedIds2 = new Set(detectedLoras2.map((ln) => ln.node_id))
-        setAddedLoras((prev) => prev.filter((a) => detectedIds2.has(a.chain_anchor)))
+        const modelRootIds2 = findModelRootIds(workflow)
+        setAddedLoras((prev) => prev.filter((a) => detectedIds2.has(a.chain_anchor) || modelRootIds2.has(a.chain_anchor)))
 
         const otype2 = (data.output_type as string) || 'unknown'
         setOutputType(otype2)
@@ -1422,10 +1550,12 @@ function ComfyGenBlock({
   // wins. Logic lives in workflow-settings.ts so the overlap rule is
   // unit-testable without mounting the 2,500-line component.
   const autoDetectedKeys = useMemo(
+    // sgs-ui-8zu: MoE owned_keys are suppressed from the generic Workflow
+    // Settings panel so the paired steps/boundary fields aren't double-exposed.
     () => collectAutoDetectedKeys({
-      ksamplers, loraNodes, resolutionNodes, frameCounts, refVideo, loadNodes, textOverrides,
+      ksamplers, loraNodes, resolutionNodes, frameCounts, refVideo, loadNodes, textOverrides, moePairs,
     }),
-    [ksamplers, loraNodes, resolutionNodes, frameCounts, refVideo, loadNodes, textOverrides],
+    [ksamplers, loraNodes, resolutionNodes, frameCounts, refVideo, loadNodes, textOverrides, moePairs],
   )
 
   const visibleWorkflowSettings = useMemo(
@@ -1442,6 +1572,20 @@ function ComfyGenBlock({
     () => extractWorkflowSettingDefaults(workflowJson, workflowSettings),
     [workflowJson, workflowSettings],
   )
+
+  // Seed anchor for adding the FIRST LoRA to a workflow that ships none: the
+  // base model loader. Lets "Add LoRA" work on clean no-LoRA presets (the
+  // backend splices the new loader right after this node). Null if unparseable.
+  const loraSeedAnchor = useMemo(() => {
+    if (!workflowJson.trim()) return null
+    try {
+      const roots = findModelRootIds(JSON.parse(workflowJson))
+      const first = roots.entries().next().value
+      return first ? { node_id: first[0], class_type: first[1] } : null
+    } catch {
+      return null
+    }
+  }, [workflowJson])
 
   // Active scope key for the per-(preset, workflow) override map. Empty when
   // no preset is selected → panel is hidden, so the key is irrelevant.
@@ -1461,6 +1605,27 @@ function ComfyGenBlock({
     })
   }, [settingsScope, setWorkflowSettingsOverridesByScope])
 
+  // sgs-ui-lix0: hide _ComfyGen-detected fields whose <node_id>.<field> is
+  // already driven by an auto-detected panel OR declared as a preset knob —
+  // the existing panel wins, only un-claimed inputs show in their own section.
+  const visibleComfygenOverrides = useMemo(() => {
+    const presetKeys = new Set(workflowSettings.map((s) => `${s.node_id}.${s.field}`))
+    return comfygenOverrides.filter((o) => {
+      const key = `${o.node_id}.${o.field}`
+      return !autoDetectedKeys.has(key) && !presetKeys.has(key)
+    })
+  }, [comfygenOverrides, autoDetectedKeys, workflowSettings])
+  const setComfygenOverrideValue = useCallback((key: string, value: string) => {
+    setComfygenOverrideValues((prev) => ({ ...prev, [key]: value }))
+  }, [setComfygenOverrideValues])
+  const resetComfygenOverrideValue = useCallback((key: string) => {
+    setComfygenOverrideValues((prev) => {
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+  }, [setComfygenOverrideValues])
+
   // Build base overrides from current UI state (shared by single and batch paths)
   const buildBaseOverrides = useCallback((freshInputs: Record<string, unknown>) => {
     const fileInputs: Record<string, { field: string; media_url: string }> = {}
@@ -1472,19 +1637,46 @@ function ComfyGenBlock({
     }
     const upstreamPromptText = typeof freshInputs.prompt === 'string' ? freshInputs.prompt.trim()
       : Array.isArray(freshInputs.prompt) ? ((freshInputs.prompt as string[]).filter(Boolean)[0] || '').trim() : ''
-    const { overrides, bypassLoras } = buildOverridesPure({
+    // Per-field prompt text: resolve each upstream-bound segment to its own
+    // chosen writer (tagged by blockId), so two segments can carry two prompts.
+    const producerValues = getUpstreamProducerValues(blockId, PORT_TEXT)
+    const textByBlockId = new Map<string, string>()
+    for (const p of producerValues) {
+      if (!upstreamPromptOptions.some((o) => o.value === p.blockId)) continue
+      const t = typeof p.value === 'string' ? p.value
+        : Array.isArray(p.value) ? (p.value as string[]).filter((v) => typeof v === 'string')[0] ?? ''
+        : ''
+      textByBlockId.set(p.blockId, t.trim())
+    }
+    const upstreamPromptTextByField: Record<string, string> = {}
+    for (const to of textOverrides) {
+      const key = `${to.node_id}.${to.input_name}`
+      if (!textUpstreamFlags[key]) continue
+      const src = resolveFieldSourceValue(key)
+      const t = src ? textByBlockId.get(src) : undefined
+      if (t) upstreamPromptTextByField[key] = t
+    }
+    // sgs-ui-8zu: buildOverrides strips MoE-owned steps/boundary keys from the
+    // per-sampler loop and writes them via the post-loop MoE fan-out instead
+    // (single-writer; chip-bypassing). resolveMoeSteps inside the lib applies
+    // the clamp/default math, so the call site only forwards raw state.
+    const { overrides, bypassLoras, powerLoraOverrides: powerLoraEntries } = buildOverridesPure({
       ksamplers, ksamplerOverrides, resolutionNodes, resolutionOverrides,
       frameCounts, frameOverrides, refVideo, refVideoOverrides,
-      loraNodes, loraOverrides, autoSelect, autoNumeric,
-      textOverrides, textValues, textUpstreamFlags, upstreamPromptText,
+      loraNodes, loraOverrides, powerLoraOverrides, autoSelect, autoNumeric,
+      textOverrides, textValues, textUpstreamFlags, upstreamPromptText, upstreamPromptTextByField,
+      moePairs, moeOverrides,
     })
     // sgs-ui-gb4: merge user-edited Workflow Settings knobs as additional
     // <node_id>.<field> entries. Auto-detected fields win (the panel doesn't
     // render an overlapping row, and mergeSettingsOverrides won't clobber an
     // existing key either — belt + suspenders).
     const merged = mergeSettingsOverrides(overrides, visibleWorkflowSettings, workflowSettingsOverrides)
-    return { fileInputs, overrides: merged, bypassLoras }
-  }, [nodeMappings, ksamplers, ksamplerOverrides, resolutionNodes, resolutionOverrides, frameCounts, frameOverrides, refVideo, refVideoOverrides, loraNodes, loraOverrides, autoSelect, autoNumeric, textOverrides, textValues, textUpstreamFlags, visibleWorkflowSettings, workflowSettingsOverrides])
+    // sgs-ui-lix0: layer _ComfyGen-tagged overrides on top. Same merge helper, so
+    // any key an earlier panel already set still wins (won't be clobbered).
+    const mergedAll = mergeSettingsOverrides(merged, visibleComfygenOverrides, comfygenOverrideValues)
+    return { fileInputs, overrides: mergedAll, bypassLoras, powerLoraEntries }
+  }, [nodeMappings, ksamplers, ksamplerOverrides, resolutionNodes, resolutionOverrides, frameCounts, frameOverrides, refVideo, refVideoOverrides, loraNodes, loraOverrides, powerLoraOverrides, autoSelect, autoNumeric, textOverrides, textValues, textUpstreamFlags, moePairs, moeOverrides, visibleWorkflowSettings, workflowSettingsOverrides, visibleComfygenOverrides, comfygenOverrideValues, getUpstreamProducerValues, blockId, upstreamPromptOptions, resolveFieldSourceValue])
 
   // Timers/listeners live inside registerExecute's closure and are cleared
   // on AbortSignal (see onAbort handlers below) — react-doctor's
@@ -1503,11 +1695,11 @@ function ComfyGenBlock({
       setDownloadError('')
       setDownloadStatus('')
 
-      const { fileInputs, overrides: baseOverrides, bypassLoras } = buildBaseOverrides(freshInputs)
+      const { fileInputs, overrides: baseOverrides, bypassLoras, powerLoraEntries } = buildBaseOverrides(freshInputs)
 
       // --- BATCH PATH ---
       const axes = automateEnabled
-        ? computeAxesPure({ ksamplers, ksamplerOverrides, loraNodes, loraOverrides, autoNumeric, autoSelect, autoText, textOverrides, textValues, textUpstreamFlags })
+        ? computeAxesPure({ ksamplers, ksamplerOverrides, loraNodes, loraOverrides, autoNumeric, autoSelect, autoText, textOverrides, textValues, textUpstreamFlags, moePairs })
         : []
 
       // Auto-detect upstream prompt array → add as batch axis
@@ -1630,6 +1822,7 @@ function ComfyGenBlock({
                 lock_seed: lockSeed || undefined,
                 bypass_loras: bypassLoras.length > 0 ? bypassLoras : undefined,
                 added_loras: addedLoras.length > 0 ? serializeAddedLoras(addedLoras) : undefined,
+                power_lora_overrides: powerLoraEntries.length > 0 ? powerLoraEntries : undefined,
               }),
             })
             const data = await res.json()
@@ -1657,15 +1850,30 @@ function ComfyGenBlock({
                 const jobMeta: Record<string, unknown> = {
                   seed: ja.seed,
                   software: 'ComfyUI (comfy-gen)',
+                  // Resource hashes drive CivitAI model auto-detection on share.
+                  // Dropping these (regression 49a3280) silently broke detection.
+                  ...buildResourceMeta(ja),
                 }
-                // Extract KSampler settings from the merged overrides
+                // Extract KSampler settings from the merged overrides.
+                // sgs-ui-8zu (NO DOUBLE-REPORT): the per-node loop SKIPS any
+                // MoE-owned node entirely (same moeOwnedNodeIds set as the
+                // override loop + render). A MoE pair contributes ONLY via the
+                // pair-level total_steps + split below (from resolveMoeSteps —
+                // never reverse-read end_at_step/start_at_step/steps_to_run), so
+                // a MoE node's raw steps/cfg is not emitted alongside the pair.
                 const inferenceSettings: Record<string, string> = {}
-                for (const ks of ksamplers.slice(0, 3)) {
+                for (const ks of ksamplers.filter((k, i) => isVisibleSampler(k, i, moeOwnedNodeIds))) {
+                  if (moeOwnedNodeIds.has(ks.node_id)) continue
                   for (const f of ['steps', 'cfg', 'denoise', 'sampler_name', 'scheduler'] as const) {
                     const key = `${ks.node_id}.${f}`
                     if (allOverrides[key]) inferenceSettings[f] = allOverrides[key]
                   }
                 }
+                // Pair-level total_steps + split, qualified by high_node_id (so
+                // two MoE pairs never clobber each other on a flat key). The
+                // keying lives in the unit-tested buildMoeInferenceSettings
+                // helper — single source, no inline duplication.
+                Object.assign(inferenceSettings, buildMoeInferenceSettings(moePairs, moeOverrides))
                 if (Object.keys(inferenceSettings).length > 0) jobMeta.inference_settings = inferenceSettings
                 // LoRA info
                 const loraNames: string[] = []
@@ -1753,6 +1961,7 @@ function ComfyGenBlock({
           lock_seed: lockSeed || undefined,
           bypass_loras: bypassLoras.length > 0 ? bypassLoras : undefined,
           added_loras: addedLoras.length > 0 ? serializeAddedLoras(addedLoras) : undefined,
+          power_lora_overrides: powerLoraEntries.length > 0 ? powerLoraEntries : undefined,
         }),
       })
       const data = await res.json()
@@ -1773,15 +1982,25 @@ function ComfyGenBlock({
       // Build metadata from UI state + backend response
       const singleMeta: Record<string, unknown> = {
         job_ids: [jobId], seed: jobAny.seed, software: 'ComfyUI (comfy-gen)',
+        // Resource hashes for CivitAI auto-detection (parity with batch path).
+        ...buildResourceMeta(jobAny),
       }
-      // KSampler settings from what we submitted
+      // KSampler settings from what we submitted.
+      // sgs-ui-8zu (NO DOUBLE-REPORT): same as the multi-job reporter — the
+      // per-node loop SKIPS any MoE-owned node entirely (same moeOwnedNodeIds
+      // set); the MoE pair contributes ONLY pair-level total_steps + split (via
+      // resolveMoeSteps, never reverse-read from boundary fields).
       const singleInference: Record<string, string> = {}
-      for (const ks of ksamplers.slice(0, 3)) {
+      for (const ks of ksamplers.filter((k, i) => isVisibleSampler(k, i, moeOwnedNodeIds))) {
+        if (moeOwnedNodeIds.has(ks.node_id)) continue
         for (const f of ['steps', 'cfg', 'denoise', 'sampler_name', 'scheduler'] as const) {
           const key = `${ks.node_id}.${f}`
           if (baseOverrides[key]) singleInference[f] = baseOverrides[key]
         }
       }
+      // Pair-level metadata via the same unit-tested helper as the multi-job
+      // reporter — qualified by high_node_id, no inline keying duplication.
+      Object.assign(singleInference, buildMoeInferenceSettings(moePairs, moeOverrides))
       if (Object.keys(singleInference).length > 0) singleMeta.inference_settings = singleInference
       // LoRAs
       const singleLoras: string[] = []
@@ -2328,6 +2547,59 @@ function ComfyGenBlock({
         </CollapsibleSection>
       ))}
 
+      {/* sgs-ui-8zu: MoE Sampler — one Total Steps + one Split per detected
+          high/low expert pair. Owns the paired `steps` + boundary fields; the
+          underlying experts still render in the KSampler section below for
+          per-expert cfg/sampler/scheduler/seed. resolveMoeSteps is the single
+          source for the displayed {total,split} (display-clamp, raw store). */}
+      {moePairs.map((mp) => {
+        const ov = moeOverrides[mp.high_node_id] ?? { total: '', split: '' }
+        const { total, split } = resolveMoeSteps(mp, ov)
+        const setOv = (patch: Partial<MoeOverride>) =>
+          setMoeOverrides((prev) => ({
+            ...prev,
+            [mp.high_node_id]: { ...(prev[mp.high_node_id] ?? { total: '', split: '' }), ...patch },
+          }))
+        return (
+          <CollapsibleSection
+            key={`moe-${mp.high_node_id}`}
+            label="MoE Sampler"
+            badge={`${mp.label || 'MoE'} · ${mp.high_node_id}→${mp.low_node_id}`}
+          >
+            <div className="space-y-2">
+              {mp.steps_mismatch && (
+                <p className="text-[10px] text-yellow-500">
+                  samplers shipped with different step counts (high #{mp.high_node_id} runs {mp.total}); editing Total re-syncs both
+                </p>
+              )}
+              <div className="grid gap-2" style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}>
+                <div className="space-y-0.5">
+                  <span className="text-[10px] text-muted-foreground">Total Steps</span>
+                  <Input
+                    type="number"
+                    value={ov.total}
+                    onChange={(e) => setOv({ total: e.target.value })}
+                    placeholder={String(mp.total)}
+                    className="h-7 text-xs"
+                  />
+                </div>
+                <div className="space-y-0.5">
+                  <span className="text-[10px] text-muted-foreground">Split (high steps)</span>
+                  <Input
+                    type="number"
+                    value={ov.split}
+                    onChange={(e) => setOv({ split: e.target.value })}
+                    placeholder={String(mp.split)}
+                    className="h-7 text-xs"
+                  />
+                  <span className="text-[10px] text-muted-foreground">high: {split} · low: {total - split}</span>
+                </div>
+              </div>
+            </div>
+          </CollapsibleSection>
+        )
+      })}
+
       {/* KSampler overrides */}
       {ksamplers.length > 0 && (
         <CollapsibleSection
@@ -2348,15 +2620,21 @@ function ComfyGenBlock({
             </button>
           }
         >
-          {ksamplers.slice(0, 3).map((ks) => {
+          {ksamplers.filter((ks, i) => isVisibleSampler(ks, i, moeOwnedNodeIds)).map((ks) => {
+            // sgs-ui-8zu: `steps` is hidden for a MoE-owned node — its step count
+            // is driven by the MoE Sampler panel above (one steps input per
+            // expert pair). cfg/denoise stay per-expert.
+            const isMoeOwned = moeOwnedNodeIds.has(ks.node_id)
             const numericFields = [
               { key: 'steps' as const, label: 'Steps', props: { type: 'number' as const } },
               { key: 'cfg' as const, label: 'CFG', props: { type: 'number' as const, step: '0.1' } },
               { key: 'denoise' as const, label: 'Denoise', props: { type: 'number' as const, step: '0.01', min: '0', max: '1' } },
-            ].filter((f) => ks[f.key] != null)
+            ].filter((f) => ks[f.key] != null && !(isMoeOwned && f.key === 'steps'))
             const selectFields = [
-              { key: 'sampler_name' as const, label: 'Sampler', options: availableSamplers, fallback: ks.sampler_name },
-              { key: 'scheduler' as const, label: 'Scheduler', options: availableSchedulers, fallback: ks.scheduler },
+              // sgs-ui-8zu: ClownShark entries carry curated RES4LYF enums via
+              // sampler_options/scheduler_options; absence ⇒ the global cache list.
+              { key: 'sampler_name' as const, label: 'Sampler', options: ks.sampler_options ?? availableSamplers, fallback: ks.sampler_name },
+              { key: 'scheduler' as const, label: 'Scheduler', options: ks.scheduler_options ?? availableSchedulers, fallback: ks.scheduler },
             ].filter((f) => f.fallback)
             if (numericFields.length === 0 && selectFields.length === 0) return null
             return (
@@ -2405,16 +2683,21 @@ function ComfyGenBlock({
             </div>
             )
           })}
-          {ksamplers.length > 3 && (
-            <p className="text-[10px] text-yellow-500">
-              {ksamplers.length} KSamplers detected; only showing first 3
-            </p>
-          )}
+          {(() => {
+            // sgs-ui-8zu: a sampler is hidden only if it is past the first-3 cap
+            // AND not MoE-owned (MoE experts always render via isVisibleSampler).
+            const hiddenCount = ksamplers.filter((ks, i) => !isVisibleSampler(ks, i, moeOwnedNodeIds)).length
+            return hiddenCount > 0 ? (
+              <p className="text-[10px] text-yellow-500">
+                {ksamplers.length} KSamplers detected; {hiddenCount} hidden ({ksamplers.length - hiddenCount} shown)
+              </p>
+            ) : null
+          })()}
         </CollapsibleSection>
       )}
 
       {/* LoRA overrides — grouped by chain */}
-      {loraNodes.length > 0 && (() => {
+      {(loraNodes.length > 0 || loraSeedAnchor) && (() => {
         // Group loraNodes by chain_id (fallback 0 for legacy data without chain_id)
         const chainsMap = new Map<number, LoraNodeInfo[]>()
         for (const ln of loraNodes) {
@@ -2423,44 +2706,107 @@ function ComfyGenBlock({
           arr.push(ln)
           chainsMap.set(cid, arr)
         }
-        const chains = Array.from(chainsMap.entries()).sort((a, b) => a[0] - b[0])
-        const enabledCount = loraNodes.filter((ln) => loraOverrides[ln.node_id]?.enabled !== false).length
-        const totalCount = loraNodes.length + addedLoras.length
-        const enabledTotal = enabledCount + addedLoras.length
+        // No LoRA loaders → synthesize one empty chain anchored on the base model
+        // loader so the existing "Add LoRA" path can seed the first LoRA onto it.
+        const seedTail: LoraNodeInfo | null = (loraNodes.length === 0 && loraSeedAnchor)
+          ? { node_id: loraSeedAnchor.node_id, class_type: loraSeedAnchor.class_type,
+              label: 'Base model', lora_name: '', is_power: false }
+          : null
+        const chains: [number, LoraNodeInfo[]][] = seedTail
+          ? [[0, []]]
+          : Array.from(chainsMap.entries()).sort((a, b) => a[0] - b[0])
+        const addedPowerCount = Object.values(powerLoraOverrides).filter((v) => v.add).length
+        const enabledCount = loraNodes.filter((ln) => {
+          if (ln.is_power && ln.lora_key) {
+            const ov = powerLoraOverrides[`${ln.node_id}::${ln.lora_key}`]
+            return ov !== undefined ? ov.on : (ln.on ?? true)
+          }
+          return loraOverrides[ln.node_id]?.enabled !== false
+        }).length
+        const totalCount = loraNodes.length + addedLoras.length + addedPowerCount
+        const enabledTotal = enabledCount + addedLoras.length + addedPowerCount
         const showChainBadges = chains.length > 1
 
+        // sgs-ui-67rq: render a Power Lora Loader row (per lora_N entry).
+        // Composite key `${node_id}::${lora_key}` avoids collisions when many rows share node_id.
+        // Enable toggle writes `on` in place (NOT bypass/delete — wrong for a multi-LoRA node).
+        const renderPowerRow = (ln: LoraNodeInfo) => {
+          const compositeKey = `${ln.node_id}::${ln.lora_key}`
+          const ov = powerLoraOverrides[compositeKey]
+          const currentLora = ov?.lora ?? ln.lora_name
+          const currentStrength = ov?.strength ?? ln.strength_model ?? 1
+          const isOn = ov !== undefined ? ov.on : (ln.on ?? true)
+          const update = (patch: Partial<PowerLoraEntry>) =>
+            setPowerLoraOverrides((prev) => {
+              const base: PowerLoraEntry = prev[compositeKey] ?? {
+                node_id: ln.node_id,
+                lora_key: ln.lora_key!,
+                on: isOn,
+                lora: currentLora,
+                strength: currentStrength,
+              }
+              return { ...prev, [compositeKey]: { ...base, ...patch } }
+            })
+          return (
+            <div key={`power-${compositeKey}`} className="flex items-center gap-2" title={`${ln.label} · ${ln.lora_key}`}>
+              <button
+                type="button"
+                aria-label={isOn ? `Disable LoRA ${ln.label} ${ln.lora_key}` : `Enable LoRA ${ln.label} ${ln.lora_key}`}
+                onClick={() => update({ on: !isOn })}
+                className={`relative shrink-0 w-8 h-[18px] rounded-full transition-colors ${
+                  isOn ? 'bg-blue-600' : 'bg-muted-foreground/30'
+                }`}
+              >
+                <span className={`absolute top-[2px] left-[2px] w-[14px] h-[14px] rounded-full bg-white transition-transform ${
+                  isOn ? 'translate-x-[14px]' : 'translate-x-0'
+                }`} />
+              </button>
+              <div className={`min-w-0 flex-1 ${isOn ? '' : 'opacity-50 pointer-events-none'}`}>
+                {availableLoras.length > 0 ? (
+                  <AutoSelectMulti
+                    value={currentLora}
+                    onValueChange={(v) => update({ lora: v })}
+                    options={availableLoras}
+                    selectedValues={[]}
+                    onSelectedChange={() => {}}
+                    automateEnabled={false}
+                    placeholder={`${ln.label} · ${ln.lora_key}`}
+                    triggerClassName="h-7 text-xs"
+                  />
+                ) : (
+                  <Input
+                    value={currentLora}
+                    onChange={(e) => update({ lora: e.target.value })}
+                    placeholder={`${ln.label} · ${ln.lora_key}`}
+                    className="h-7 text-xs"
+                  />
+                )}
+              </div>
+              {isOn && (
+                <div className="w-28 shrink-0">
+                  <AutoSliderInput
+                    compact
+                    label="Model"
+                    value={String(currentStrength)}
+                    onChange={(v) => update({ strength: parseFloat(v) || 1 })}
+                    multiValues={[]}
+                    onMultiChange={() => {}}
+                    automateEnabled={false}
+                  />
+                </div>
+              )}
+            </div>
+          )
+        }
+
         const renderOriginalRow = (ln: LoraNodeInfo) => {
+          if (ln.is_power) return renderPowerRow(ln)
           const ov = loraOverrides[ln.node_id]
           const hasClip = ln.class_type === 'LoraLoader'
           const isEnabled = ov?.enabled !== false
           return (
-            <div key={`orig-${ln.node_id}`} className="space-y-1.5">
-              <span className="text-[10px] text-muted-foreground">{ln.label}</span>
+            <div key={`orig-${ln.node_id}`} className="space-y-1" title={ln.label}>
               <div className="flex items-center gap-2">
-                <div className={`min-w-0 flex-1 ${isEnabled ? '' : 'opacity-50 pointer-events-none'}`}>
-                  {availableLoras.length > 0 ? (
-                    <AutoSelectMulti
-                      value={ov?.lora_name || ln.lora_name}
-                      onValueChange={(v) => setLoraOverrides((prev) => ({ ...prev, [ln.node_id]: { ...prev[ln.node_id], lora_name: v } }))}
-                      options={availableLoras}
-                      selectedValues={autoSelect[`${ln.node_id}.lora_name`] || []}
-                      onSelectedChange={(vals) => setAutoSelect((prev) => ({ ...prev, [`${ln.node_id}.lora_name`]: vals }))}
-                      automateEnabled={automateEnabled}
-                      placeholder={ln.lora_name}
-                      triggerClassName="h-7 text-xs"
-                    />
-                  ) : (
-                    <Input
-                      value={ov?.lora_name ?? ln.lora_name}
-                      onChange={(e) => setLoraOverrides((prev) => ({
-                        ...prev,
-                        [ln.node_id]: { ...prev[ln.node_id], lora_name: e.target.value },
-                      }))}
-                      placeholder={ln.lora_name}
-                      className="h-7 text-xs"
-                    />
-                  )}
-                </div>
                 <button
                   type="button"
                   aria-label={isEnabled ? `Disable LoRA ${ln.label}` : `Enable LoRA ${ln.label}`}
@@ -2476,27 +2822,60 @@ function ComfyGenBlock({
                     isEnabled ? 'translate-x-[14px]' : 'translate-x-0'
                   }`} />
                 </button>
-              </div>
-              <div className={`space-y-1 ${isEnabled ? '' : 'opacity-50 pointer-events-none'}`}>
-                <AutoSliderInput
-                  label="Model"
-                  value={ov?.strength_model ?? (ln.strength_model != null ? String(ln.strength_model) : '1')}
-                  onChange={(v) => setLoraOverrides((prev) => ({ ...prev, [ln.node_id]: { ...prev[ln.node_id], strength_model: v } }))}
-                  multiValues={autoNumeric[`${ln.node_id}.strength_model`] || []}
-                  onMultiChange={(vals) => setAutoNumeric((prev) => ({ ...prev, [`${ln.node_id}.strength_model`]: vals }))}
-                  automateEnabled={automateEnabled}
-                />
-                {hasClip && (
-                  <AutoSliderInput
-                    label="CLIP"
-                    value={ov?.strength_clip ?? (ln.strength_clip != null ? String(ln.strength_clip) : '1')}
-                    onChange={(v) => setLoraOverrides((prev) => ({ ...prev, [ln.node_id]: { ...prev[ln.node_id], strength_clip: v } }))}
-                    multiValues={autoNumeric[`${ln.node_id}.strength_clip`] || []}
-                    onMultiChange={(vals) => setAutoNumeric((prev) => ({ ...prev, [`${ln.node_id}.strength_clip`]: vals }))}
-                    automateEnabled={automateEnabled}
-                  />
+                <div className={`min-w-0 flex-1 ${isEnabled ? '' : 'opacity-50 pointer-events-none'}`}>
+                  {availableLoras.length > 0 ? (
+                    <AutoSelectMulti
+                      value={ov?.lora_name || ln.lora_name}
+                      onValueChange={(v) => setLoraOverrides((prev) => ({ ...prev, [ln.node_id]: { ...prev[ln.node_id], lora_name: v } }))}
+                      options={availableLoras}
+                      selectedValues={autoSelect[`${ln.node_id}.lora_name`] || []}
+                      onSelectedChange={(vals) => setAutoSelect((prev) => ({ ...prev, [`${ln.node_id}.lora_name`]: vals }))}
+                      automateEnabled={automateEnabled}
+                      placeholder={ln.label}
+                      triggerClassName="h-7 text-xs"
+                    />
+                  ) : (
+                    <Input
+                      value={ov?.lora_name ?? ln.lora_name}
+                      onChange={(e) => setLoraOverrides((prev) => ({
+                        ...prev,
+                        [ln.node_id]: { ...prev[ln.node_id], lora_name: e.target.value },
+                      }))}
+                      placeholder={ln.label}
+                      className="h-7 text-xs"
+                    />
+                  )}
+                </div>
+                {isEnabled && (
+                  <div className="w-28 shrink-0">
+                    <AutoSliderInput
+                      compact
+                      label="Model"
+                      value={ov?.strength_model ?? (ln.strength_model != null ? String(ln.strength_model) : '1')}
+                      onChange={(v) => setLoraOverrides((prev) => ({ ...prev, [ln.node_id]: { ...prev[ln.node_id], strength_model: v } }))}
+                      multiValues={autoNumeric[`${ln.node_id}.strength_model`] || []}
+                      onMultiChange={(vals) => setAutoNumeric((prev) => ({ ...prev, [`${ln.node_id}.strength_model`]: vals }))}
+                      automateEnabled={automateEnabled}
+                    />
+                  </div>
                 )}
               </div>
+              {hasClip && isEnabled && (
+                <div className="flex items-center gap-2 pl-10">
+                  <span className="text-[10px] text-muted-foreground w-8 shrink-0">CLIP</span>
+                  <div className="w-28 shrink-0">
+                    <AutoSliderInput
+                      compact
+                      label="CLIP"
+                      value={ov?.strength_clip ?? (ln.strength_clip != null ? String(ln.strength_clip) : '1')}
+                      onChange={(v) => setLoraOverrides((prev) => ({ ...prev, [ln.node_id]: { ...prev[ln.node_id], strength_clip: v } }))}
+                      multiValues={autoNumeric[`${ln.node_id}.strength_clip`] || []}
+                      onMultiChange={(vals) => setAutoNumeric((prev) => ({ ...prev, [`${ln.node_id}.strength_clip`]: vals }))}
+                      automateEnabled={automateEnabled}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )
         }
@@ -2508,20 +2887,7 @@ function ComfyGenBlock({
           const removeAdded = () =>
             setAddedLoras((prev) => prev.filter((x) => x.id !== a.id))
           return (
-            <div key={`added-${a.id}`} className={`space-y-1.5 pl-2 border-l-2 border-dashed ${colors.border}`}>
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] text-muted-foreground">
-                  added <span className="text-[9px] opacity-60">({a.class_type === 'LoraLoader' ? 'with CLIP' : 'model only'})</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={removeAdded}
-                  title="Remove added LoRA"
-                  className="text-[10px] text-muted-foreground hover:text-red-400 px-1"
-                >
-                  ✕
-                </button>
-              </div>
+            <div key={`added-${a.id}`} className={`space-y-1 pl-2 border-l-2 border-dashed ${colors.border}`} title={`added (${a.class_type === 'LoraLoader' ? 'with CLIP' : 'model only'})`}>
               <div className="flex items-center gap-2">
                 <div className="min-w-0 flex-1">
                   <AutoSelectMulti
@@ -2535,41 +2901,91 @@ function ComfyGenBlock({
                     triggerClassName="h-7 text-xs"
                   />
                 </div>
-              </div>
-              <div className="space-y-1">
-                <AutoSliderInput
-                  label="Model"
-                  value={a.strength_model}
-                  onChange={(v) => updateAdded({ strength_model: v })}
-                  multiValues={[]}
-                  onMultiChange={() => {}}
-                  automateEnabled={false}
-                />
-                {hasClip && (
+                <div className="w-28 shrink-0">
                   <AutoSliderInput
-                    label="CLIP"
-                    value={a.strength_clip}
-                    onChange={(v) => updateAdded({ strength_clip: v })}
+                    compact
+                    label="Model"
+                    value={a.strength_model}
+                    onChange={(v) => updateAdded({ strength_model: v })}
                     multiValues={[]}
                     onMultiChange={() => {}}
                     automateEnabled={false}
                   />
-                )}
+                </div>
+                <button
+                  type="button"
+                  onClick={removeAdded}
+                  title="Remove added LoRA"
+                  className="text-[10px] text-muted-foreground hover:text-red-400 px-1 shrink-0"
+                >
+                  ✕
+                </button>
               </div>
+              {hasClip && (
+                <div className="flex items-center gap-2 pl-2">
+                  <span className="text-[10px] text-muted-foreground w-8 shrink-0">CLIP</span>
+                  <div className="w-28 shrink-0">
+                    <AutoSliderInput
+                      compact
+                      label="CLIP"
+                      value={a.strength_clip}
+                      onChange={(v) => updateAdded({ strength_clip: v })}
+                      multiValues={[]}
+                      onMultiChange={() => {}}
+                      automateEnabled={false}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )
         }
 
+        // When the panel is long, collapse all chains but the first by default
+        // and cap the panel height so it can't dominate the canvas.
+        const dense = totalCount > 6
         return (
           <CollapsibleSection
             label="LoRAs"
             badge={enabledTotal === totalCount ? `${totalCount}` : `${enabledTotal}/${totalCount}`}
           >
-            {chains.map(([cid, chainNodes]) => {
+           <div className={dense ? 'space-y-2 max-h-[360px] overflow-y-auto pr-1' : 'space-y-2'}>
+            {chains.map(([cid, chainNodes], chainIndex) => {
               const colors = CHAIN_COLORS[cid % CHAIN_COLORS.length]
-              const tail = chainNodes[chainNodes.length - 1]
+              const tail = chainNodes[chainNodes.length - 1] ?? seedTail!
+              const chainOpen = !showChainBadges || (expandedChains[cid] ?? (!dense || chainIndex === 0))
               const addedForChain = addedLoras.filter((a) => a.chain_anchor === tail.node_id)
               const addLora = () => {
+                // sgs-ui-67rq: Power nodes get a new lora_N appended inside the same node,
+                // not a separate LoraLoader spliced in. Regular nodes keep the existing path.
+                if (tail.is_power) {
+                  // Find the highest lora_N index already in the chain for this node
+                  const powerKeysForNode = Object.keys(powerLoraOverrides).filter(
+                    (k) => k.startsWith(`${tail.node_id}::lora_`)
+                  )
+                  const existingKeys = chainNodes
+                    .filter((n) => n.node_id === tail.node_id && n.lora_key)
+                    .map((n) => n.lora_key!)
+                  const allKeys = [...existingKeys, ...powerKeysForNode.map((k) => k.split('::')[1])]
+                  const maxN = allKeys.reduce((m, k) => {
+                    const n = parseInt(k.replace('lora_', ''), 10)
+                    return isNaN(n) ? m : Math.max(m, n)
+                  }, 0)
+                  const newKey = `lora_${maxN + 1}`
+                  const compositeKey = `${tail.node_id}::${newKey}`
+                  setPowerLoraOverrides((prev) => ({
+                    ...prev,
+                    [compositeKey]: {
+                      node_id: tail.node_id,
+                      lora_key: newKey,
+                      on: true,
+                      lora: '',
+                      strength: 1,
+                      add: true,
+                    },
+                  }))
+                  return
+                }
                 const newEntry: AddedLora = {
                   id: (typeof crypto !== 'undefined' && 'randomUUID' in crypto)
                     ? crypto.randomUUID()
@@ -2584,20 +3000,80 @@ function ComfyGenBlock({
                 }
                 setAddedLoras((prev) => [...prev, newEntry])
               }
+              // sgs-ui-67rq: added power rows for this chain (keyed add:true entries in powerLoraOverrides)
+              const addedPowerForChain = Object.entries(powerLoraOverrides)
+                .filter(([k, v]) => k.startsWith(`${tail.node_id}::`) && v.add)
+                .map(([, v]) => v)
+              const chainCount = chainNodes.length + addedForChain.length + addedPowerForChain.length
               return (
                 <div key={`chain-${cid}`} className="space-y-2">
                   {showChainBadges && (
-                    <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setExpandedChains((prev) => ({ ...prev, [cid]: !chainOpen }))}
+                      aria-expanded={chainOpen}
+                      className="flex items-center gap-1.5 w-full text-left hover:opacity-80"
+                    >
+                      <span className="text-[10px] text-muted-foreground w-2 shrink-0">{chainOpen ? '▾' : '▸'}</span>
                       <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium border ${colors.badge}`}>
                         Chain {cid + 1}
                       </span>
-                      <span className="text-[10px] text-muted-foreground">
-                        {chainNodes.length + addedForChain.length} LoRA{chainNodes.length + addedForChain.length === 1 ? '' : 's'}
+                      <span className="text-[10px] text-muted-foreground truncate min-w-0">{chainNodes[0]?.label}</span>
+                      <span className="text-[10px] text-muted-foreground ml-auto shrink-0 tabular-nums">
+                        {chainCount} LoRA{chainCount === 1 ? '' : 's'}
                       </span>
-                    </div>
+                    </button>
                   )}
+                  {chainOpen && (<>
                   {chainNodes.map(renderOriginalRow)}
                   {addedForChain.map((a) => renderAddedRow(a, colors))}
+                  {addedPowerForChain.map((entry) => {
+                    const compositeKey = `${entry.node_id}::${entry.lora_key}`
+                    const remove = () => setPowerLoraOverrides((prev) => {
+                      const next = { ...prev }
+                      delete next[compositeKey]
+                      return next
+                    })
+                    const update = (patch: Partial<PowerLoraEntry>) =>
+                      setPowerLoraOverrides((prev) => ({ ...prev, [compositeKey]: { ...prev[compositeKey], ...patch } }))
+                    return (
+                      <div key={`power-added-${compositeKey}`} className={`flex items-center gap-2 pl-2 border-l-2 border-dashed ${colors.border}`} title={`added (power · ${entry.lora_key})`}>
+                        <div className="min-w-0 flex-1">
+                          {availableLoras.length > 0 ? (
+                            <AutoSelectMulti
+                              value={entry.lora}
+                              onValueChange={(v) => update({ lora: v })}
+                              options={availableLoras}
+                              selectedValues={[]}
+                              onSelectedChange={() => {}}
+                              automateEnabled={false}
+                              placeholder="Pick a LoRA..."
+                              triggerClassName="h-7 text-xs"
+                            />
+                          ) : (
+                            <Input
+                              value={entry.lora}
+                              onChange={(e) => update({ lora: e.target.value })}
+                              placeholder="Pick a LoRA..."
+                              className="h-7 text-xs"
+                            />
+                          )}
+                        </div>
+                        <div className="w-28 shrink-0">
+                          <AutoSliderInput
+                            compact
+                            label="Model"
+                            value={String(entry.strength)}
+                            onChange={(v) => update({ strength: parseFloat(v) || 1 })}
+                            multiValues={[]}
+                            onMultiChange={() => {}}
+                            automateEnabled={false}
+                          />
+                        </div>
+                        <button type="button" onClick={remove} title="Remove added LoRA" className="text-[10px] text-muted-foreground hover:text-red-400 px-1 shrink-0">✕</button>
+                      </div>
+                    )
+                  })}
                   <button
                     type="button"
                     onClick={addLora}
@@ -2605,9 +3081,11 @@ function ComfyGenBlock({
                   >
                     <span className="text-sm font-bold leading-none">+</span> Add LoRA to {showChainBadges ? `chain ${cid + 1}` : 'chain'}
                   </button>
+                  </>)}
                 </div>
               )
             })}
+           </div>
           </CollapsibleSection>
         )
       })()}
@@ -2696,11 +3174,69 @@ function ComfyGenBlock({
         </CollapsibleSection>
       )}
 
+      {/* sgs-ui-lix0: Workflow-Specific Overrides — values from nodes the author
+          tagged `<title>_ComfyGen`, minus any input another panel already drives. */}
+      {visibleComfygenOverrides.length > 0 && (
+        <CollapsibleSection
+          label="Workflow-Specific Overrides"
+          badge={visibleComfygenOverrides.length > 1 ? `${visibleComfygenOverrides.length} fields` : undefined}
+        >
+          {visibleComfygenOverrides.map((o) => {
+            const key = `${o.node_id}.${o.field}`
+            const raw = comfygenOverrideValues[key]
+            const hasOverride = raw !== undefined && raw !== ''
+            const defaultVal = String(o.current_value)
+            const display = hasOverride ? raw : defaultVal
+            return (
+              <div key={key} className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <Label className="text-xs">{o.label}</Label>
+                  {hasOverride && (
+                    <button
+                      type="button"
+                      onClick={() => resetComfygenOverrideValue(key)}
+                      title="Reset to workflow value"
+                      className="text-[10px] text-muted-foreground hover:text-foreground px-1"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+                {o.type === 'int' || o.type === 'float' ? (
+                  <Input
+                    type="number"
+                    value={display}
+                    onChange={(e) => setComfygenOverrideValue(key, e.target.value)}
+                    placeholder="Workflow value"
+                    // float allows decimals; int restricts the spinner to whole
+                    // steps. Types are authoritative (object_info schema), so a
+                    // whole-number float like shift=5 still accepts decimals.
+                    step={o.type === 'float' ? 'any' : 1}
+                    className="h-7 text-xs"
+                  />
+                ) : (
+                  <Input
+                    value={display}
+                    onChange={(e) => setComfygenOverrideValue(key, e.target.value)}
+                    placeholder="Workflow value"
+                    className="h-7 text-xs"
+                  />
+                )}
+              </div>
+            )
+          })}
+        </CollapsibleSection>
+      )}
+
       {/* Text overrides — grouped by node label */}
       {Object.entries(textOverrideGroups).map(([groupLabel, items]) => {
         const renderTextField = (to: TextOverrideInfo, showLabel: boolean) => {
           const key = `${to.node_id}.${to.input_name}`
           const usesUpstream = Boolean(textUpstreamFlags[key])
+          // Per-field source/label/text so two segments can pull from two writers.
+          const fieldSourceValue = resolveFieldSourceValue(key)
+          const fieldSourceLabel = upstreamPromptOptions.find((o) => o.value === fieldSourceValue)?.label
+          const fieldUpstreamText = fieldSourceValue ? (promptTextByBlockId.get(fieldSourceValue) ?? '') : ''
           return (
             <div key={key} className="space-y-1">
               <div className="flex items-center justify-between">
@@ -2714,16 +3250,24 @@ function ComfyGenBlock({
                 </Label>
                 {hasUpstreamPrompt && (
                   <Select
-                    value={usesUpstream ? '__upstream__' : MANUAL_SOURCE}
-                    onValueChange={(v) => setTextUpstreamFlags((prev) => ({ ...prev, [key]: v === '__upstream__' }))}
+                    value={usesUpstream ? (fieldSourceValue ?? MANUAL_SOURCE) : MANUAL_SOURCE}
+                    onValueChange={(v) => {
+                      if (v === MANUAL_SOURCE) {
+                        setTextUpstreamFlags((prev) => ({ ...prev, [key]: false }))
+                        return
+                      }
+                      setTextUpstreamFlags((prev) => ({ ...prev, [key]: true }))
+                      // Record this segment's writer independently (not the shared port source).
+                      setTextFieldSource((prev) => ({ ...prev, [key]: v }))
+                    }}
                   >
                     <SelectTrigger className="h-6 w-auto max-w-[140px] text-[10px] shrink-0">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value={MANUAL_SOURCE}>Manual</SelectItem>
-                      {promptSourceOptions.filter((o) => o.value !== MANUAL_SOURCE).map((option) => (
-                        <SelectItem key={option.value} value="__upstream__">{option.label}</SelectItem>
+                      {upstreamPromptOptions.map((option) => (
+                        <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
@@ -2736,11 +3280,11 @@ function ComfyGenBlock({
                       <path d="M2 6h8M7 3l3 3-3 3" />
                     </svg>
                     <span className="text-[10px] text-blue-400 font-medium">
-                      From {promptSourceOptions.find((o) => o.value !== MANUAL_SOURCE)?.label || 'pipeline'}
+                      From {fieldSourceLabel || 'pipeline'}
                     </span>
                   </div>
-                  {upstreamPromptText ? (
-                    <p className="text-xs text-muted-foreground line-clamp-4">{upstreamPromptText}</p>
+                  {fieldUpstreamText ? (
+                    <p className="text-xs text-muted-foreground line-clamp-4">{fieldUpstreamText}</p>
                   ) : (
                     <p className="text-xs text-muted-foreground/50 italic">Will be provided when pipeline runs</p>
                   )}
@@ -2751,7 +3295,7 @@ function ComfyGenBlock({
                     value={textValues[key] ?? ''}
                     onChange={(e) => setTextValues((prev) => ({ ...prev, [key]: e.target.value }))}
                     placeholder={to.current_value ? undefined : 'Enter text...'}
-                    className="min-h-[60px] max-h-[120px] text-xs resize-y overflow-y-auto"
+                    className="min-h-[60px] max-h-[480px] text-xs resize-y overflow-y-auto"
                   />
                   {/* Extra prompt textareas in automation mode */}
                   {/* Prompt variants have no stable id; values can be empty/duplicate so index is the only viable key. */}
@@ -2765,7 +3309,7 @@ function ComfyGenBlock({
                           return { ...prev, [key]: arr }
                         })}
                         placeholder={`Prompt variant ${idx + 2}...`}
-                        className="min-h-[60px] max-h-[120px] text-xs resize-y overflow-y-auto border-amber-500/30"
+                        className="min-h-[60px] max-h-[480px] text-xs resize-y overflow-y-auto border-amber-500/30"
                       />
                       <button
                         type="button"
@@ -2872,6 +3416,7 @@ export const blockDef: BlockDef = {
     'text_overrides',
     'text_values',
     'text_upstream',
+    'text_field_source',
     'resolution_nodes',
     'resolution_overrides',
     'frame_counts',
@@ -2883,6 +3428,9 @@ export const blockDef: BlockDef = {
     // Workflow Settings panel just like the other panels.
     'workflow_settings',
     'workflow_settings_overrides',
+    // sgs-ui-lix0: _ComfyGen-tagged detected fields + the user's edits.
+    'comfygen_overrides',
+    'comfygen_override_values',
     'output_type',
     'lock_seed',
     'automate_enabled',

@@ -402,7 +402,7 @@ def test_validate_huggingface_success(client, store, mocker):
     mocker.patch.object(
         settings_validators,
         "_huggingface_auth_check",
-        return_value={"name": "aviv-test", "type": "user"},
+        return_value={"name": "example-test", "type": "user"},
     )
     r = client.post("/api/settings/validate/huggingface")
     assert r.status_code == 200

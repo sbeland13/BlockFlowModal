@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
@@ -15,9 +16,9 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
-from backend import comfy_gen_cli, config, media_meta, services, state
+from backend import comfy_gen_cli, config, db, media_meta, services, state
 
 router = APIRouter()
 
@@ -536,6 +537,47 @@ def _detect_ksamplers(workflow: dict[str, Any]) -> list[dict[str, Any]]:
 
         samplers.append(entry)
 
+    # ClownsharKSampler_Beta nodes — all params inline, RES4LYF-specific enums
+    for node_id, node in workflow.items():
+        if not isinstance(node, dict):
+            continue
+        if node.get("class_type") != "ClownsharKSampler_Beta":
+            continue
+        inputs = node.get("inputs", {})
+        meta_title = node.get("_meta", {}).get("title", "")
+        entry: dict[str, Any] = {
+            "node_id": node_id,
+            "class_type": "ClownsharKSampler_Beta",
+        }
+        if meta_title and meta_title != "ClownsharKSampler_Beta":
+            entry["label"] = meta_title
+        steps = _resolve_input(workflow, inputs.get("steps"))
+        if isinstance(steps, (int, float)):
+            entry["steps"] = int(steps)
+        cfg = _resolve_input(workflow, inputs.get("cfg"))
+        if isinstance(cfg, (int, float)):
+            entry["cfg"] = cfg
+        # seed from "seed" field — NOT noise_seed. Must emit seed=0 (no truthiness check).
+        seed_raw = inputs.get("seed")
+        seed_resolved = _resolve_input(workflow, seed_raw)
+        if isinstance(seed_resolved, (int, float)):
+            entry["seed"] = int(seed_resolved)
+        denoise = _resolve_input(workflow, inputs.get("denoise"))
+        if isinstance(denoise, (int, float)):
+            entry["denoise"] = round(float(denoise), 3)
+        sampler_name = inputs.get("sampler_name")
+        if isinstance(sampler_name, str):
+            entry["sampler_name"] = sampler_name
+        scheduler = inputs.get("scheduler")
+        if isinstance(scheduler, str):
+            entry["scheduler"] = scheduler
+        # Attach curated RES4LYF option lists so the frontend uses the correct
+        # namespace instead of the generic KSampler enum.  Presence of these
+        # fields on the entry is the frontend discriminator (see DESIGN.md).
+        entry["sampler_options"] = _union(CLOWNSHARK_SAMPLERS, [sampler_name] if isinstance(sampler_name, str) else [])
+        entry["scheduler_options"] = _union(CLOWNSHARK_SCHEDULERS, [scheduler] if isinstance(scheduler, str) else [])
+        samplers.append(entry)
+
     # SamplerCustom nodes — inline cfg/noise_seed, wired sampler/sigmas
     for node_id, node in workflow.items():
         if not isinstance(node, dict):
@@ -559,11 +601,23 @@ def _detect_ksamplers(workflow: dict[str, Any]) -> list[dict[str, Any]]:
             entry["cfg"] = cfg_val
             override_map["cfg"] = f"{node_id}.cfg"
 
-        # Inline noise_seed
-        seed_val = _resolve_input(workflow, inputs.get("noise_seed"))
+        # noise_seed: inline literal, or wired through Primitive/Seed nodes.
+        seed_raw = inputs.get("noise_seed")
+        seed_val = _resolve_input(workflow, seed_raw)
         if isinstance(seed_val, (int, float)):
             entry["seed"] = int(seed_val)
             override_map["seed"] = f"{node_id}.noise_seed"
+        elif isinstance(seed_raw, list):
+            # Wired noise_seed (e.g. ← PrimitiveInt ← Seed (rgthree)). Walk to the
+            # literal source so the override targets a real field, not the dead
+            # `<sampler>.seed` fallback. Samplers sharing a source dedupe to one
+            # seed at randomize time.
+            src = _find_upstream_source(workflow, seed_raw, value_keys=_SEED_VALUE_KEYS)
+            if src:
+                walked = _walk_upstream_value(workflow, seed_raw, value_keys=_SEED_VALUE_KEYS)
+                if walked is not None:
+                    entry["seed"] = int(walked)
+                override_map["seed"] = f"{src[0]}.{src[1]}"
 
         # Trace sampler input → KSamplerSelect (if applicable); other sampler
         # nodes (SamplerLCM, etc.) have no sampler_name and are skipped here
@@ -607,16 +661,427 @@ _KNOWN_LATENT_NODES = {
     "EmptyLatentImage", "SDXLEmptyLatentSizePicker+",
     "EmptyLTXVLatentVideo", "EmptySD3LatentImage",
     "EmptyFlux2LatentImage",
-    "WanAnimateToVideo",
+    "WanAnimateToVideo", "WanImageToVideo",
 }
+
+# ---------------------------------------------------------------------------
+# ClownsharKSampler_Beta curated sampler / scheduler lists (O3 — IN v1)
+#
+# These are the RES4LYF-namespace enums.  Standard ComfyUI sampler names
+# (euler, dpmpp_2m, …) are a different namespace and must NOT be offered.
+# The current node value is always unioned in at detection time, so a future
+# RES4LYF sampler not yet listed here will still appear for that node.
+#
+# Source of truth: RES4LYF (github.com/ClownsharkBatwing/RES4LYF).
+#   Samplers   = beta/rk_coefficients_beta.py RK_SAMPLER_NAMES_BETA_FOLDERS,
+#                the folder-prefixed form ClownsharKSampler_Beta shows by
+#                default. process_sampler_name() strips the folder, so these
+#                are accepted regardless of the node's display-category setting.
+#   Schedulers = comfy.samplers SCHEDULER_NAMES + RES4LYF's bong_tangent + beta57
+#                (added in RES4LYF/__init__.py).
+# ---------------------------------------------------------------------------
+CLOWNSHARK_SAMPLERS: list[str] = [
+    "none",
+    "multistep/res_2m",
+    "multistep/res_3m",
+    "multistep/dpmpp_2m",
+    "multistep/dpmpp_3m",
+    "multistep/abnorsett_2m",
+    "multistep/abnorsett_3m",
+    "multistep/abnorsett_4m",
+    "multistep/deis_2m",
+    "multistep/deis_3m",
+    "multistep/deis_4m",
+    "exponential/res_2s_rkmk2e",
+    "exponential/res_2s",
+    "exponential/res_2s_stable",
+    "exponential/res_3s",
+    "exponential/res_3s_non-monotonic",
+    "exponential/res_3s_alt",
+    "exponential/res_3s_cox_matthews",
+    "exponential/res_3s_lie",
+    "exponential/res_3s_sunstar",
+    "exponential/res_3s_strehmel_weiner",
+    "exponential/res_4s_krogstad",
+    "exponential/res_4s_krogstad_alt",
+    "exponential/res_4s_strehmel_weiner",
+    "exponential/res_4s_strehmel_weiner_alt",
+    "exponential/res_4s_cox_matthews",
+    "exponential/res_4s_cfree4",
+    "exponential/res_4s_friedli",
+    "exponential/res_4s_minchev",
+    "exponential/res_4s_munthe-kaas",
+    "exponential/res_5s",
+    "exponential/res_5s_hochbruck-ostermann",
+    "exponential/res_6s",
+    "exponential/res_8s",
+    "exponential/res_8s_alt",
+    "exponential/res_10s",
+    "exponential/res_15s",
+    "exponential/res_16s",
+    "exponential/etdrk2_2s",
+    "exponential/etdrk3_a_3s",
+    "exponential/etdrk3_b_3s",
+    "exponential/etdrk4_4s",
+    "exponential/etdrk4_4s_alt",
+    "exponential/dpmpp_2s",
+    "exponential/dpmpp_sde_2s",
+    "exponential/dpmpp_3s",
+    "exponential/lawson2a_2s",
+    "exponential/lawson2b_2s",
+    "exponential/lawson4_4s",
+    "exponential/lawson41-gen_4s",
+    "exponential/lawson41-gen-mod_4s",
+    "exponential/ddim",
+    "hybrid/pec423_2h2s",
+    "hybrid/pec433_2h3s",
+    "hybrid/abnorsett2_1h2s",
+    "hybrid/abnorsett3_2h2s",
+    "hybrid/abnorsett4_3h2s",
+    "hybrid/lawson42-gen-mod_1h4s",
+    "hybrid/lawson43-gen-mod_2h4s",
+    "hybrid/lawson44-gen-mod_3h4s",
+    "hybrid/lawson45-gen-mod_4h4s",
+    "linear/ralston_2s",
+    "linear/ralston_3s",
+    "linear/ralston_4s",
+    "linear/midpoint_2s",
+    "linear/heun_2s",
+    "linear/heun_3s",
+    "linear/houwen-wray_3s",
+    "linear/kutta_3s",
+    "linear/ssprk3_3s",
+    "linear/ssprk4_4s",
+    "linear/rk38_4s",
+    "linear/rk4_4s",
+    "linear/rk5_7s",
+    "linear/rk6_7s",
+    "linear/bogacki-shampine_4s",
+    "linear/bogacki-shampine_7s",
+    "linear/dormand-prince_6s",
+    "linear/dormand-prince_13s",
+    "linear/tsi_7s",
+    "linear/euler",
+    "diag_implicit/irk_exp_diag_2s",
+    "diag_implicit/kraaijevanger_spijker_2s",
+    "diag_implicit/qin_zhang_2s",
+    "diag_implicit/pareschi_russo_2s",
+    "diag_implicit/pareschi_russo_alt_2s",
+    "diag_implicit/crouzeix_2s",
+    "diag_implicit/crouzeix_3s",
+    "diag_implicit/crouzeix_3s_alt",
+    "fully_implicit/gauss-legendre_2s",
+    "fully_implicit/gauss-legendre_3s",
+    "fully_implicit/gauss-legendre_4s",
+    "fully_implicit/gauss-legendre_4s_alternating_a",
+    "fully_implicit/gauss-legendre_4s_ascending_a",
+    "fully_implicit/gauss-legendre_4s_alt",
+    "fully_implicit/gauss-legendre_5s",
+    "fully_implicit/gauss-legendre_5s_ascending",
+    "fully_implicit/radau_ia_2s",
+    "fully_implicit/radau_ia_3s",
+    "fully_implicit/radau_iia_2s",
+    "fully_implicit/radau_iia_3s",
+    "fully_implicit/radau_iia_3s_alt",
+    "fully_implicit/radau_iia_5s",
+    "fully_implicit/radau_iia_7s",
+    "fully_implicit/radau_iia_9s",
+    "fully_implicit/radau_iia_11s",
+    "fully_implicit/lobatto_iiia_2s",
+    "fully_implicit/lobatto_iiia_3s",
+    "fully_implicit/lobatto_iiia_4s",
+    "fully_implicit/lobatto_iiib_2s",
+    "fully_implicit/lobatto_iiib_3s",
+    "fully_implicit/lobatto_iiib_4s",
+    "fully_implicit/lobatto_iiic_2s",
+    "fully_implicit/lobatto_iiic_3s",
+    "fully_implicit/lobatto_iiic_4s",
+    "fully_implicit/lobatto_iiic_star_2s",
+    "fully_implicit/lobatto_iiic_star_3s",
+    "fully_implicit/lobatto_iiid_2s",
+    "fully_implicit/lobatto_iiid_3s",
+]
+
+CLOWNSHARK_SCHEDULERS: list[str] = [
+    "simple",
+    "sgm_uniform",
+    "karras",
+    "exponential",
+    "ddim_uniform",
+    "beta",
+    "normal",
+    "linear_quadratic",
+    "kl_optimal",
+    "bong_tangent",
+    "beta57",
+]
+
+
+def _union(base: list[str], extras: list[str]) -> list[str]:
+    """Return base with any extras not already present appended, preserving order."""
+    seen = set(base)
+    result = list(base)
+    for x in extras:
+        if x and x not in seen:
+            seen.add(x)
+            result.append(x)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# MoE pair detection
+# ---------------------------------------------------------------------------
+
+# Pass-through latent node types the upstream walk may traverse.  v1: empty
+# (direct wire only required).  Extend with evidence (e.g. LatentUpscale that
+# does not meaningfully change the latent) in a follow-up bead.
+_LATENT_PASSTHROUGH: frozenset[str] = frozenset()
+
+# Supported MoE families (same class_type on both experts)
+_MOE_FAMILIES = frozenset({"KSamplerAdvanced", "ClownsharKSampler_Beta"})
+
+
+def _chain_links_directly(workflow: dict[str, Any], low_id: str, high_id: str) -> bool:
+    """Return True if the LOW sampler's latent_image is a DIRECT ["high_id", 0] wire.
+
+    v1: direct-only (no passthrough walk).  _LATENT_PASSTHROUGH is reserved for
+    follow-up when a concrete passthrough use-case appears.
+    """
+    low_node = workflow.get(str(low_id))
+    if not isinstance(low_node, dict):
+        return False
+    latent_ref = low_node.get("inputs", {}).get("latent_image")
+    if not isinstance(latent_ref, list) or len(latent_ref) != 2:
+        return False
+    return str(latent_ref[0]) == str(high_id) and latent_ref[1] == 0
+
+
+def _ksa_boundary_ok(high_inputs: dict, low_inputs: dict) -> bool:
+    """Check KSamplerAdvanced boundary signals (signal-3 in DESIGN.md).
+
+    HIGH: add_noise=="enable" AND end_at_step in [1, steps-1].
+    LOW:  add_noise=="disable" AND start_at_step == HIGH.end_at_step.
+    """
+    if high_inputs.get("add_noise") != "enable":
+        return False
+    if low_inputs.get("add_noise") != "disable":
+        return False
+    steps = high_inputs.get("steps")
+    end_at = high_inputs.get("end_at_step")
+    if not isinstance(steps, (int, float)) or not isinstance(end_at, (int, float)):
+        return False
+    steps = int(steps)
+    end_at = int(end_at)
+    if end_at < 1 or end_at >= steps:
+        return False
+    start_at = low_inputs.get("start_at_step")
+    if not isinstance(start_at, (int, float)):
+        return False
+    return int(start_at) == end_at
+
+
+def _clownshark_boundary_ok(high_inputs: dict, low_inputs: dict) -> bool:
+    """Check ClownsharKSampler_Beta boundary signals (signal-3 in DESIGN.md).
+
+    HIGH: sampler_mode=="standard" AND steps_to_run in [1, steps-1].
+    LOW:  sampler_mode=="resample".
+    """
+    if high_inputs.get("sampler_mode") != "standard":
+        return False
+    if low_inputs.get("sampler_mode") != "resample":
+        return False
+    steps = high_inputs.get("steps")
+    run = high_inputs.get("steps_to_run")
+    if not isinstance(steps, (int, float)) or not isinstance(run, (int, float)):
+        return False
+    steps = int(steps)
+    run = int(run)
+    return 1 <= run <= steps - 1
+
+
+def _detect_moe_pairs(workflow: dict[str, Any]) -> list[dict[str, Any]]:
+    """Find MoE sampler pairs (KSamplerAdvanced or ClownsharKSampler_Beta).
+
+    Returns a list of dicts per DESIGN.md "MoE pair output dict" — one entry
+    per detected pair.  A pair requires ALL three signals (DESIGN "Detection
+    contract"):
+      1. Same class_type in a supported MoE family.
+      2. LOW.latent_image is a DIRECT ["high", 0] wire (v1: no passthrough).
+      3. Family-specific boundary signals are present and well-formed.
+
+    If direction (signal-2) and marker (signal-3) disagree, the pair is
+    rejected — no guessing.  If a same-family connected component has size != 2,
+    no pair is emitted for that component (handles 3+ chains conservatively).
+    Two independent pairs in one workflow both emit.
+    """
+    pairs: list[dict[str, Any]] = []
+
+    # Collect all supported-family nodes grouped by class_type
+    by_family: dict[str, list[str]] = {}
+    for node_id, node in workflow.items():
+        if not isinstance(node, dict):
+            continue
+        ct = node.get("class_type", "")
+        if ct in _MOE_FAMILIES:
+            by_family.setdefault(ct, []).append(node_id)
+
+    for family, node_ids in by_family.items():
+        # Build the chain graph within this family: which node feeds which via
+        # latent_image?  Each node in this family that directly receives from
+        # another family node is a "LOW"; the feeder is "HIGH".
+        family_set = set(node_ids)
+
+        # Find direct chain links within the family
+        # links: list of (high_id, low_id)
+        links: list[tuple[str, str]] = []
+        for low_id in node_ids:
+            low_node = workflow.get(str(low_id))
+            if not isinstance(low_node, dict):
+                continue
+            latent_ref = low_node.get("inputs", {}).get("latent_image")
+            if not isinstance(latent_ref, list) or len(latent_ref) != 2:
+                continue
+            high_id = str(latent_ref[0])
+            if high_id in family_set and latent_ref[1] == 0:
+                links.append((high_id, low_id))
+
+        # Build adjacency: who is fed by whom (same-family only)
+        # feeds[X] = set of Y where X feeds Y (X is HIGH for Y)
+        feeds: dict[str, set[str]] = {nid: set() for nid in node_ids}
+        is_low: set[str] = set()
+        for hi, lo in links:
+            feeds[hi].add(lo)
+            is_low.add(lo)
+
+        # Connected components in the undirected version of the chain graph
+        # (we need to check component size before pairing)
+        adj: dict[str, set[str]] = {nid: set() for nid in node_ids}
+        for hi, lo in links:
+            adj[hi].add(lo)
+            adj[lo].add(hi)
+
+        visited: set[str] = set()
+
+        def _component(start: str) -> set[str]:
+            comp: set[str] = set()
+            stack = [start]
+            while stack:
+                cur = stack.pop()
+                if cur in comp:
+                    continue
+                comp.add(cur)
+                stack.extend(adj[cur] - comp)
+            return comp
+
+        for nid in node_ids:
+            if nid in visited:
+                continue
+            comp = _component(nid)
+            visited.update(comp)
+
+            # Only pair when the connected component has exactly two members
+            # (one source, one sink).  3+ → no pair (O1 deferred).
+            if len(comp) != 2:
+                continue
+
+            # Extract the single link within this 2-node component
+            comp_links = [(hi, lo) for hi, lo in links if hi in comp and lo in comp]
+            if len(comp_links) != 1:
+                continue
+            high_id, low_id = comp_links[0]
+
+            high_node = workflow.get(str(high_id), {})
+            low_node = workflow.get(str(low_id), {})
+            high_inputs = high_node.get("inputs", {})
+            low_inputs = low_node.get("inputs", {})
+
+            # Signal-3: family-specific boundary check
+            if family == "KSamplerAdvanced":
+                if not _ksa_boundary_ok(high_inputs, low_inputs):
+                    continue
+                # Direction-marker consistency: signal-2 says high_id is feeder,
+                # signal-3 confirms add_noise=enable on high.  Already checked above.
+                split = int(high_inputs["end_at_step"])
+                split_targets = {
+                    f"{high_id}.end_at_step": "split",
+                    f"{low_id}.start_at_step": "split",
+                }
+                owned_keys = [
+                    f"{high_id}.steps", f"{low_id}.steps",
+                    f"{high_id}.end_at_step", f"{low_id}.start_at_step",
+                ]
+            else:  # ClownsharKSampler_Beta
+                if not _clownshark_boundary_ok(high_inputs, low_inputs):
+                    continue
+                split = int(high_inputs["steps_to_run"])
+                split_targets = {
+                    f"{high_id}.steps_to_run": "split",
+                }
+                owned_keys = [
+                    f"{high_id}.steps", f"{low_id}.steps",
+                    f"{high_id}.steps_to_run",
+                ]
+
+            high_steps = int(high_inputs.get("steps", 0))
+            low_steps = int(low_inputs.get("steps", 0))
+            steps_mismatch = high_steps != low_steps
+
+            meta_title = high_node.get("_meta", {}).get("title", "")
+            label: str | None = None
+            if meta_title and meta_title not in ("KSamplerAdvanced", "ClownsharKSampler_Beta"):
+                label = meta_title
+
+            pair: dict[str, Any] = {
+                "family": family,
+                "high_node_id": high_id,
+                "low_node_id": low_id,
+                "total": high_steps,
+                "split": split,
+                "steps_mismatch": steps_mismatch,
+                "total_targets": [f"{high_id}.steps", f"{low_id}.steps"],
+                "split_targets": split_targets,
+                "owned_keys": owned_keys,
+            }
+            if label is not None:
+                pair["label"] = label
+
+            pairs.append(pair)
+
+    return pairs
 
 _PRIMITIVE_TYPES = {"PrimitiveInt", "PrimitiveFloat", "Primitive int [Crystools]"}
 
+# Literal-bearing field names a seed wire can terminate in, in priority order:
+# Seed (rgthree) / Seed nodes use `seed`, RandomNoise uses `noise_seed`,
+# PrimitiveInt uses `value`.
+_SEED_VALUE_KEYS = ("seed", "noise_seed", "value")
 
-def _walk_upstream_value(workflow: dict[str, Any], wired_ref: list, max_depth: int = 8) -> int | float | None:
+
+def _next_upstream_refs(inputs: dict[str, Any], prefer_keys: tuple[str, ...]) -> list[list]:
+    """Wired (list) inputs to follow upstream. When prefer_keys is set and the
+    node carries a matching wired input (e.g. a resize node with both 'width' and
+    'height'), follow ONLY that dimension so width/height don't conflate. Falls
+    back to all wired inputs when no preferred key is present (e.g. an aspect-ratio
+    switch whose inputs are ANY/IF_TRUE/IF_FALSE)."""
+    wired = [v for v in inputs.values() if isinstance(v, list) and len(v) >= 2]
+    if prefer_keys:
+        preferred = [v for k, v in inputs.items()
+                     if k in prefer_keys and isinstance(v, list) and len(v) >= 2]
+        if preferred:
+            return preferred
+    return wired
+
+
+def _walk_upstream_value(workflow: dict[str, Any], wired_ref: list, max_depth: int = 8,
+                         prefer_keys: tuple[str, ...] = (),
+                         value_keys: tuple[str, ...] = ("value",)) -> int | float | None:
     """Follow a wired input upstream to find its literal numeric value.
 
-    Handles chains like: EmptyLTXVLatentVideo.width ← ComfyMathExpression ← PrimitiveInt.
+    Handles chains like: EmptyLTXVLatentVideo.width ← ComfyMathExpression ← PrimitiveInt,
+    or SamplerCustom.noise_seed ← PrimitiveInt ← Seed (rgthree).
+    prefer_keys biases the walk toward the matching dimension at each hop;
+    value_keys are the literal-bearing fields to terminate on (e.g. `value` for
+    dimensions, `seed`/`noise_seed`/`value` for seeds).
     Returns None if no literal value is found within max_depth hops.
     """
     seen: set[str] = set()
@@ -636,22 +1101,15 @@ def _walk_upstream_value(workflow: dict[str, Any], wired_ref: list, max_depth: i
         if not isinstance(node, dict):
             continue
         inputs = node.get("inputs", {})
-        class_type = node.get("class_type", "")
 
-        # If this is a primitive node, return its value directly
-        if class_type in _PRIMITIVE_TYPES:
-            val = inputs.get("value")
-            if isinstance(val, (int, float)):
-                return val
+        # Terminate on the first literal-bearing field, in priority order.
+        for vk in value_keys:
+            if vk in inputs and isinstance(inputs[vk], (int, float)):
+                return inputs[vk]
 
-        # Check for a literal "value" field (generic)
-        if "value" in inputs and isinstance(inputs["value"], (int, float)):
-            return inputs["value"]
-
-        # Follow wired inputs upstream — look for numeric-like input names
-        for key, val in inputs.items():
-            if isinstance(val, list) and len(val) >= 2:
-                queue.append((str(val[0]), depth + 1))
+        # Follow wired inputs upstream — biased toward the matching dimension.
+        for val in _next_upstream_refs(inputs, prefer_keys):
+            queue.append((str(val[0]), depth + 1))
 
     return None
 
@@ -690,8 +1148,8 @@ def _detect_resolution_nodes(workflow: dict[str, Any]) -> list[dict[str, Any]]:
 
         # For known latent nodes with wired values, walk upstream to find source
         if is_known and (w_wired or h_wired):
-            upstream_w = _walk_upstream_value(workflow, w_val) if w_wired else None
-            upstream_h = _walk_upstream_value(workflow, h_val) if h_wired else None
+            upstream_w = _walk_upstream_value(workflow, w_val, prefer_keys=("width", "width_override")) if w_wired else None
+            upstream_h = _walk_upstream_value(workflow, h_val, prefer_keys=("height", "height_override")) if h_wired else None
             literal_w = int(w_val) if not w_wired and isinstance(w_val, (int, float)) else None
             literal_h = int(h_val) if not h_wired and isinstance(h_val, (int, float)) else None
 
@@ -700,8 +1158,8 @@ def _detect_resolution_nodes(workflow: dict[str, Any]) -> list[dict[str, Any]]:
 
             if resolved_w is not None or resolved_h is not None:
                 # Find the actual source nodes for overriding
-                w_source = _find_upstream_source(workflow, w_val) if w_wired else None
-                h_source = _find_upstream_source(workflow, h_val) if h_wired else None
+                w_source = _find_upstream_source(workflow, w_val, prefer_keys=("width", "width_override")) if w_wired else None
+                h_source = _find_upstream_source(workflow, h_val, prefer_keys=("height", "height_override")) if h_wired else None
 
                 entry: dict[str, Any] = {
                     "node_id": node_id,
@@ -747,9 +1205,15 @@ def _detect_resolution_nodes(workflow: dict[str, Any]) -> list[dict[str, Any]]:
     return results
 
 
-def _find_upstream_source(workflow: dict[str, Any], wired_ref: list, max_depth: int = 8) -> tuple[str, str] | None:
+def _find_upstream_source(workflow: dict[str, Any], wired_ref: list, max_depth: int = 8,
+                          prefer_keys: tuple[str, ...] = (),
+                          value_keys: tuple[str, ...] = ("value",)) -> tuple[str, str] | None:
     """Find the upstream source node and field that holds a literal numeric value.
 
+    prefer_keys biases the walk toward the matching dimension at each hop, so a
+    resize node carrying both width+height routes to the right source primitive.
+    value_keys are the literal-bearing fields to terminate on (e.g. `value` for
+    dimensions, `seed`/`noise_seed`/`value` for seeds).
     Returns (node_id, field_name) of the node whose value should be overridden.
     """
     seen: set[str] = set()
@@ -768,20 +1232,15 @@ def _find_upstream_source(workflow: dict[str, Any], wired_ref: list, max_depth: 
         if not isinstance(node, dict):
             continue
         inputs = node.get("inputs", {})
-        class_type = node.get("class_type", "")
 
-        # Primitive node — this is the source
-        if class_type in _PRIMITIVE_TYPES and "value" in inputs and isinstance(inputs["value"], (int, float)):
-            return (node_id, "value")
+        # Terminate on the first node carrying a literal in a value_keys field.
+        for vk in value_keys:
+            if vk in inputs and isinstance(inputs[vk], (int, float)):
+                return (node_id, vk)
 
-        # Any node with a literal "value" field
-        if "value" in inputs and isinstance(inputs["value"], (int, float)):
-            return (node_id, "value")
-
-        # Follow wired inputs upstream
-        for key, val in inputs.items():
-            if isinstance(val, list) and len(val) >= 2:
-                queue.append((str(val[0]), depth + 1))
+        # Follow wired inputs upstream — biased toward the matching dimension.
+        for val in _next_upstream_refs(inputs, prefer_keys):
+            queue.append((str(val[0]), depth + 1))
 
     return None
 
@@ -853,63 +1312,110 @@ def _detect_frame_count(workflow: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 _LORA_CLASS_TYPES = {"LoraLoader", "LoraLoaderModelOnly"}
+_POWER_LORA_CLASS_TYPE = "Power Lora Loader (rgthree)"
 
 
 def _detect_lora_nodes(workflow: dict[str, Any]) -> list[dict[str, Any]]:
     """Detect LoRA loader nodes and their current settings.
 
     Returns list of {node_id, class_type, label, lora_name, strength_model, strength_clip?}
+    for regular loaders, and {node_id, lora_key, class_type, label, lora_name, strength_model,
+    on, is_power} for each lora_N entry in Power Lora Loader (rgthree) nodes. All entries are
     ordered by their chain position (follows model input wiring).
     """
+    # Collect one entry per node-level chain participant (for ordering); power nodes
+    # contribute a single chain slot but expand to N rows below.
     lora_nodes: dict[str, dict[str, Any]] = {}
+    # Power rows are stored per (node_id, lora_key) so they can be expanded after ordering.
+    power_rows: dict[str, list[dict[str, Any]]] = {}  # node_id -> list of row dicts
+
     for node_id, node in workflow.items():
         if not isinstance(node, dict):
             continue
         class_type = node.get("class_type", "")
-        if class_type not in _LORA_CLASS_TYPES:
-            continue
         inputs = node.get("inputs", {})
         title = node.get("_meta", {}).get("title", "")
-        entry: dict[str, Any] = {
-            "node_id": node_id,
-            "class_type": class_type,
-            "label": title or class_type,
-            "lora_name": inputs.get("lora_name", ""),
-        }
-        sm = inputs.get("strength_model")
-        if isinstance(sm, (int, float)):
-            entry["strength_model"] = round(float(sm), 3)
-        sc = inputs.get("strength_clip")
-        if isinstance(sc, (int, float)) and class_type == "LoraLoader":
-            entry["strength_clip"] = round(float(sc), 3)
-        # Track which node feeds into this one (for ordering)
-        model_input = inputs.get("model")
-        if isinstance(model_input, list) and len(model_input) >= 2:
-            entry["_model_source"] = str(model_input[0])
-        lora_nodes[node_id] = entry
+
+        if class_type in _LORA_CLASS_TYPES:
+            entry: dict[str, Any] = {
+                "node_id": node_id,
+                "class_type": class_type,
+                "label": title or class_type,
+                "lora_name": inputs.get("lora_name", ""),
+            }
+            sm = inputs.get("strength_model")
+            if isinstance(sm, (int, float)):
+                entry["strength_model"] = round(float(sm), 3)
+            sc = inputs.get("strength_clip")
+            if isinstance(sc, (int, float)) and class_type == "LoraLoader":
+                entry["strength_clip"] = round(float(sc), 3)
+            model_input = inputs.get("model")
+            if isinstance(model_input, list) and len(model_input) >= 2:
+                entry["_model_source"] = str(model_input[0])
+            lora_nodes[node_id] = entry
+
+        elif class_type == _POWER_LORA_CLASS_TYPE:
+            # Collect per-lora_N rows; store a chain-level placeholder for ordering.
+            rows: list[dict[str, Any]] = []
+            for key, val in inputs.items():
+                if not (key.startswith("lora_") and key[5:].isdigit()):
+                    continue
+                if not isinstance(val, dict):
+                    continue
+                # Must have at least the 'lora' field to be a real lora entry
+                if "lora" not in val:
+                    continue
+                raw_strength = val.get("strength", 1)
+                strength_model = round(float(raw_strength), 3) if isinstance(raw_strength, (int, float)) else 1.0
+                row: dict[str, Any] = {
+                    "node_id": node_id,
+                    "lora_key": key,
+                    "class_type": class_type,
+                    "label": title or class_type,
+                    "lora_name": val.get("lora", ""),
+                    "strength_model": strength_model,
+                    "on": bool(val.get("on", True)),
+                    "is_power": True,
+                }
+                rows.append(row)
+            if rows:
+                # Sort rows by lora_N index so lora_1 < lora_2 < ...
+                rows.sort(key=lambda r: int(r["lora_key"][5:]))
+                power_rows[node_id] = rows
+                # Chain placeholder — carries model source for ordering; power rows inherit chain_id
+                placeholder: dict[str, Any] = {"node_id": node_id, "_is_power_placeholder": True}
+                model_input = inputs.get("model")
+                if isinstance(model_input, list) and len(model_input) >= 2:
+                    placeholder["_model_source"] = str(model_input[0])
+                lora_nodes[node_id] = placeholder
 
     # Order by chain: start from nodes whose model source is not another LoRA
-    lora_ids = set(lora_nodes.keys())
+    all_lora_ids = set(lora_nodes.keys())
     ordered: list[dict[str, Any]] = []
     remaining = dict(lora_nodes)
 
-    # Find roots (LoRAs whose model source is not another LoRA)
+    # Find roots (LoRAs whose model source is not another LoRA in the set)
     roots = [nid for nid, n in remaining.items()
-             if n.get("_model_source") not in lora_ids]
-    # Follow chains from roots, assigning a chain_id per root
-    placed = set()
+             if n.get("_model_source") not in all_lora_ids]
+    placed: set[str] = set()
     chain_id = 0
     for root in roots:
-        current = root
+        current: str | None = root
         chain_assigned = False
         while current and current in remaining and current not in placed:
-            node = remaining[current]
+            node_entry = remaining[current]
             placed.add(current)
-            clean = {k: v for k, v in node.items() if not k.startswith("_")}
-            clean["chain_id"] = chain_id
-            ordered.append(clean)
+            if node_entry.get("_is_power_placeholder"):
+                # Expand to one row per lora_N, all sharing this chain_id
+                for row in power_rows.get(current, []):
+                    row_copy = dict(row)
+                    row_copy["chain_id"] = chain_id
+                    ordered.append(row_copy)
+            else:
+                clean = {k: v for k, v in node_entry.items() if not k.startswith("_")}
+                clean["chain_id"] = chain_id
+                ordered.append(clean)
             chain_assigned = True
-            # Find next LoRA that uses this one as model source
             current = next(
                 (nid for nid, n in remaining.items()
                  if n.get("_model_source") == current and nid not in placed),
@@ -917,15 +1423,75 @@ def _detect_lora_nodes(workflow: dict[str, Any]) -> list[dict[str, Any]]:
             )
         if chain_assigned:
             chain_id += 1
-    # Add any remaining (disconnected) LoRAs — each gets its own chain_id
-    for nid, node in remaining.items():
+
+    # Add any remaining (disconnected) nodes — each gets its own chain_id
+    for nid, node_entry in remaining.items():
         if nid not in placed:
-            clean = {k: v for k, v in node.items() if not k.startswith("_")}
-            clean["chain_id"] = chain_id
+            if node_entry.get("_is_power_placeholder"):
+                for row in power_rows.get(nid, []):
+                    row_copy = dict(row)
+                    row_copy["chain_id"] = chain_id
+                    ordered.append(row_copy)
+            else:
+                clean = {k: v for k, v in node_entry.items() if not k.startswith("_")}
+                clean["chain_id"] = chain_id
+                ordered.append(clean)
             chain_id += 1
-            ordered.append(clean)
 
     return ordered
+
+
+def _apply_power_lora_overrides(workflow: dict, entries: list[dict]) -> dict:
+    """Apply Power Lora Loader overrides by direct workflow mutation.
+
+    Each entry: {node_id, lora_key, on, lora, strength, add?: true}.
+    For a normal entry, mutates workflow[node_id]["inputs"][lora_key] in place
+    (preserving any extra keys). For add:true, inserts a new lora_key only if
+    that key does not already exist in the node. Skips gracefully if the node
+    is missing or is not a Power Lora Loader node.
+    """
+    for entry in entries:
+        node_id = str(entry.get("node_id", ""))
+        lora_key = str(entry.get("lora_key", ""))
+        node = workflow.get(node_id)
+        if not node or not isinstance(node, dict):
+            continue
+        if node.get("class_type") != _POWER_LORA_CLASS_TYPE:
+            continue
+        inputs = node.setdefault("inputs", {})
+        is_add = bool(entry.get("add"))
+        if is_add:
+            # Reallocate to the next free lora_N index on collision rather than
+            # silently dropping the entry (e.g. when a lora_N with no 'lora' field
+            # occupies a slot that escaped detection).
+            if lora_key in inputs:
+                existing_ns = {
+                    int(k[5:]) for k in inputs
+                    if k.startswith("lora_") and k[5:].isdigit()
+                }
+                n = 1
+                while n in existing_ns:
+                    n += 1
+                lora_key = f"lora_{n}"
+            inputs[lora_key] = {
+                "on": bool(entry.get("on", True)),
+                "lora": str(entry.get("lora", "")),
+                "strength": float(entry.get("strength", 1.0)),
+            }
+        else:
+            existing = inputs.get(lora_key)
+            if isinstance(existing, dict):
+                # Merge — preserve any unknown extra keys
+                existing["on"] = bool(entry.get("on", True))
+                existing["lora"] = str(entry.get("lora", existing.get("lora", "")))
+                existing["strength"] = float(entry.get("strength", existing.get("strength", 1.0)))
+            else:
+                inputs[lora_key] = {
+                    "on": bool(entry.get("on", True)),
+                    "lora": str(entry.get("lora", "")),
+                    "strength": float(entry.get("strength", 1.0)),
+                }
+    return workflow
 
 
 _REF_VIDEO_NODES = {"VHS_LoadVideo"}
@@ -1028,6 +1594,32 @@ def _is_text_input(name: str, value: str) -> bool:
             return False
         return True
     return False
+
+
+def _extract_override_prompt(
+    output_data: dict[str, Any], overrides: dict[str, str] | None
+) -> str:
+    """Resolve the prompt to record for THIS job's artifact metadata.
+
+    A text OVERRIDE wins — it is the prompt actually submitted for this specific
+    job. comfy-gen's returned `prompt` is read from the workflow JSON's node text,
+    which is SHARED across a batch that varies the prompt only via per-job --override
+    flags; preferring it mis-records the same prompt for every image in the batch
+    (sgs-ui-* batch-prompt bug). Falls back to the returned prompt only when no text
+    override was sent (prompt baked into the workflow).
+
+    Uses the SAME heuristic as detection (_is_text_input) so a manual prompt in any
+    text field — `value`, `string`, prose, not just `text` — is captured, and picks
+    the longest match (the prose, not a short config value like a sampler name).
+    """
+    if overrides:
+        text_vals = [
+            v for k, v in overrides.items()
+            if isinstance(v, str) and v.strip() and _is_text_input(k.rsplit(".", 1)[-1], v)
+        ]
+        if text_vals:
+            return max(text_vals, key=len)
+    return output_data.get("prompt", "")
 
 
 def _walk_upstream_text(
@@ -1147,6 +1739,122 @@ def _detect_text_overrides(workflow: dict[str, Any]) -> list[dict[str, Any]]:
             overrides.extend(upstream)
 
     return overrides
+
+
+_COMFYGEN_SUFFIX = "_ComfyGen"
+# Title marker with an optional explicit type hint:
+#   "Shift_ComfyGen"        -> base "Shift", no forced type
+#   "Shift_ComfyGen_float"  -> base "Shift", forced type "float"
+_COMFYGEN_RE = re.compile(r"^(?P<base>.*)_ComfyGen(?:_(?P<hint>int|float|string))?$")
+
+# Authoritative ComfyUI input types, baked from /object_info (sgs-ui-xaqf).
+# A workflow's API JSON cannot distinguish INT from FLOAT for whole numbers
+# (`5` is `5`), so the static map is the source of truth: {class_type:
+# {input_name: "INT"|"FLOAT"|"STRING"|"COMBO"|"BOOLEAN"}}. Regenerate with
+# scripts/gen_comfyui_input_types.py. Missing file → empty map → value-guess.
+_INPUT_TYPES_PATH = Path(__file__).resolve().parent / "data" / "comfyui_input_types.json"
+try:
+    _COMFYUI_INPUT_TYPES: dict[str, dict[str, str]] = json.loads(_INPUT_TYPES_PATH.read_text())
+except (OSError, ValueError):
+    _COMFYUI_INPUT_TYPES = {}
+
+# ComfyUI INPUT_TYPES tag -> our WorkflowSetting type. COMBO (enum) and BOOLEAN
+# are deliberately absent: enums aren't free-text str/int/float, and bool is out
+# of scope — both map to None so the field is skipped.
+_SCHEMA_TYPE_MAP = {"INT": "int", "FLOAT": "float", "STRING": "string"}
+
+
+def _comfygen_value_type(value: Any) -> str | None:
+    """Map a literal input value to a WorkflowSetting type, or None if it is not
+    an overrideable String/Int/Float. bool is a subclass of int in Python, so it
+    must be rejected before the int check."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "string"
+    return None
+
+
+def _comfygen_field_type(class_type: str, input_name: str, value: Any, hint: str | None) -> str | None:
+    """Resolve the override type for one input, by priority:
+
+    1. Explicit title hint (author intent wins) — applies to any literal scalar.
+    2. Baked ComfyUI object_info schema (authoritative INT vs FLOAT).
+    3. Value-based guess (legacy fallback for nodes not in the schema).
+
+    Returns None when the input should not surface (wired, bool, enum/COMBO, or
+    an unknown non-scalar).
+    """
+    # Wired inputs ([node_id, slot]) are never overrideable.
+    if isinstance(value, list):
+        return None
+    # A hint forces the type, but only for a real scalar literal (not bool/None).
+    if hint is not None:
+        return hint if _comfygen_value_type(value) is not None else None
+    schema_tag = _COMFYUI_INPUT_TYPES.get(class_type, {}).get(input_name)
+    if schema_tag is not None:
+        # Known input: trust the schema. COMBO/BOOLEAN -> None (skip).
+        return _SCHEMA_TYPE_MAP.get(schema_tag)
+    # Unknown node/input: fall back to the literal's runtime type.
+    return _comfygen_value_type(value)
+
+
+def _detect_comfygen_overrides(workflow: dict[str, Any]) -> list[dict[str, Any]]:
+    """Surface overrideable values from nodes tagged via their title.
+
+    Any node whose _meta.title ends with "_ComfyGen" (optionally
+    "_ComfyGen_<int|float|string>" to force a type) exposes EACH of its literal
+    String/Int/Float inputs as an entry {node_id, field, label, type,
+    current_value}, keyed <node_id>.<field> for runtime override. Types come
+    from the title hint, then the baked object_info schema, then the literal's
+    value. Wired/bool/enum inputs are skipped. The label strips the suffix; when
+    a node yields more than one field, each is disambiguated by its input name.
+    """
+    results: list[dict[str, Any]] = []
+
+    for node_id, node in workflow.items():
+        if not isinstance(node, dict):
+            continue
+        title = node.get("_meta", {}).get("title", "")
+        if not isinstance(title, str):
+            continue
+        match = _COMFYGEN_RE.match(title)
+        if not match:
+            continue
+
+        stripped = match.group("base").rstrip(" _")
+        hint = match.group("hint")
+        class_type = node.get("class_type", "")
+        inputs = node.get("inputs", {})
+        if not isinstance(inputs, dict):
+            continue
+
+        # Collect qualifying literal inputs in declaration order.
+        fields: list[tuple[str, str, Any]] = []  # (input_name, type, value)
+        for input_name, value in inputs.items():
+            vtype = _comfygen_field_type(class_type, input_name, value, hint)
+            if vtype is not None:
+                fields.append((input_name, vtype, value))
+
+        multi = len(fields) > 1
+        for input_name, vtype, value in fields:
+            if multi:
+                label = f"{stripped} · {input_name}" if stripped else input_name
+            else:
+                label = stripped or input_name
+            results.append({
+                "node_id": node_id,
+                "field": input_name,
+                "label": label,
+                "type": vtype,
+                "current_value": value,
+            })
+
+    return results
 
 
 # ---- Progress parsing ----
@@ -1304,7 +2012,7 @@ def _download_output(url: str, job_id: str) -> Path:
 
 def _run_comfy_job(job_id: str, workflow_path: str, file_inputs: dict[str, str],
                    overrides: dict[str, str] | None = None,
-                   endpoint_id: str = "") -> None:
+                   endpoint_id: str = "", source: str = "", batch_id: str = "") -> None:
     """Run a ComfyUI workflow via comfy-gen CLI subprocess."""
     t0 = time.time()
     try:
@@ -1468,12 +2176,13 @@ def _run_comfy_job(job_id: str, workflow_path: str, file_inputs: dict[str, str],
             services._update_job(job_id, local_file=str(local_path),
                                  local_video_url=local_url, local_image_url=local_url)
 
-            # Extract prompt from overrides (keys like "65.text") if comfy-gen didn't return it
-            override_prompt = output_data.get("prompt", "")
-            if not override_prompt and overrides:
-                text_vals = [v for k, v in overrides.items() if k.endswith(".text") and v.strip()]
-                if text_vals:
-                    override_prompt = text_vals[0]
+            # Recover the prompt from overrides (any text field, not just `.text`)
+            # if comfy-gen didn't return it. See _extract_override_prompt.
+            override_prompt = _extract_override_prompt(output_data, overrides)
+            # Persist on the job so the frontend run-card metadata panel
+            # (jobAny.prompt) shows it, not just the embedded file metadata.
+            if override_prompt:
+                services._update_job(job_id, prompt=override_prompt)
 
             meta = media_meta.build_generation_meta(
                 prompt=override_prompt,
@@ -1494,6 +2203,20 @@ def _run_comfy_job(job_id: str, workflow_path: str, file_inputs: dict[str, str],
 
             services._update_job(job_id, status="COMPLETED",
                                  elapsed_seconds=round(time.time() - t0, 3))
+
+            if source == "mcp" and batch_id:
+                try:
+                    _upsert_mcp_batch_run(batch_id, job_id, local_url, {
+                        "seed": seed,
+                        "prompt": override_prompt,
+                        "software": "ComfyUI (comfy-gen)",
+                        "job_ids": [job_id],
+                        **({"width": resolution.get("width"), "height": resolution.get("height")}
+                           if isinstance(resolution, dict) and resolution.get("width") else {}),
+                        **({"overrides": overrides} if overrides else {}),
+                    })
+                except Exception as e:
+                    print(f"[comfy-gen] MCP batch run upsert failed for {job_id}: {e}", flush=True)
         except Exception as e:
             services._update_job(job_id, status="COMPLETED_WITH_WARNING",
                                  warning=f"Failed local save: {e}",
@@ -1508,6 +2231,75 @@ def _run_comfy_job(job_id: str, workflow_path: str, file_inputs: dict[str, str],
             os.unlink(workflow_path)
         except OSError:
             pass
+        if source == "mcp":
+            _publish_event({"type": "mcp", "job_id": job_id, "batch_id": batch_id, "phase": "end"})
+
+
+# MCP batch runs: each completing job appends its output to one gallery run so the
+# Artifacts MCP view fills in live. Read-modify-write of a shared run row, so the
+# concurrent sliding-window completions must serialize.
+_MCP_BATCH_LOCK = threading.Lock()
+_VIDEO_EXT = {"mp4", "webm", "mov", "mkv", "gif"}
+
+# SSE: the Artifacts MCP view subscribes to /events and revalidates on each tick, so
+# new placeholder/finished artifacts appear without polling. Events are published from
+# worker threads (the job executor), delivered to per-client asyncio queues via the
+# subscriber's own loop. The payload is just a "something changed" nudge.
+_EVENT_SUBSCRIBERS: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
+_EVENT_LOCK = threading.Lock()
+
+
+def _publish_event(event: dict[str, Any]) -> None:
+    with _EVENT_LOCK:
+        subs = list(_EVENT_SUBSCRIBERS)
+    for loop, q in subs:
+        try:
+            loop.call_soon_threadsafe(q.put_nowait, event)
+        except RuntimeError:
+            pass  # loop already closed
+
+
+def _upsert_mcp_batch_run(batch_id: str, job_id: str, url: str, meta: dict[str, Any]) -> None:
+    """Append (url, meta) to the run `run-mcp-<batch_id>`, creating it on first job.
+    Images/videos are stored as arrays so the run-card renders a growing grid."""
+    run_id = f"run-mcp-{batch_id}"
+    is_video = url.split(".")[-1].split("?")[0].lower() in _VIDEO_EXT
+    kind = "video" if is_video else "image"
+    with _MCP_BATCH_LOCK:
+        existing = db.get_run(run_id)
+        if existing:
+            br = existing["block_results"][0]
+            outputs = br["outputs"]
+            media = outputs.setdefault(kind, {"kind": kind, "value": []})
+            if not isinstance(media["value"], list):
+                media["value"] = [media["value"]]
+            media["value"].append(url)
+            md = outputs.setdefault("metadata", {"kind": "metadata", "value": []})
+            if not isinstance(md["value"], list):
+                md["value"] = [md["value"]]
+            md["value"].append(meta)
+            existing["status"] = "completed"
+            db.save_run(existing)
+            return
+        run = {
+            "id": run_id,
+            "name": f"MCP Run — {time.strftime('%b %d %H:%M')}",
+            "status": "completed",
+            "flow_snapshot": {"blocks": [], "source": "mcp"},
+            "block_results": [{
+                "block_index": 0,
+                "block_type": "comfy_gen",
+                "block_label": "ComfyGen (MCP)",
+                "status": "completed",
+                "outputs": {
+                    kind: {"kind": kind, "value": [url]},
+                    "metadata": {"kind": "metadata", "value": [meta]},
+                },
+            }],
+            # UTC-Z to match pipeline runs — the gallery text-sorts created_at
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        db.save_run(run)
 
 
 # ---- API routes ----
@@ -1606,11 +2398,13 @@ async def parse_workflow(request: Request) -> JSONResponse:
     try:
         nodes = _detect_load_nodes(workflow)
         ksamplers = _detect_ksamplers(workflow)
+        moe_pairs = _detect_moe_pairs(workflow)
         text_overrides = _detect_text_overrides(workflow)
         resolution_nodes = _detect_resolution_nodes(workflow)
         frame_counts = _detect_frame_count(workflow)
         ref_video = _detect_reference_video(workflow)
         lora_nodes = _detect_lora_nodes(workflow)
+        comfygen_overrides = _detect_comfygen_overrides(workflow)
         output_type = _detect_output_type(workflow)
     except Exception as e:
         return JSONResponse({"ok": False, "error": f"Failed to parse workflow: {e}"}, status_code=400)
@@ -1619,13 +2413,89 @@ async def parse_workflow(request: Request) -> JSONResponse:
         "ok": True,
         "load_nodes": nodes,
         "ksamplers": ksamplers,
+        "moe_pairs": moe_pairs,
         "text_overrides": text_overrides,
         "resolution_nodes": resolution_nodes,
         "frame_counts": frame_counts,
         "ref_video": ref_video,
         "lora_nodes": lora_nodes,
+        "comfygen_overrides": comfygen_overrides,
         "output_type": output_type,
     })
+
+
+def _find_model_root_anchors(workflow: dict) -> dict[str, int]:
+    """Find base model loader nodes usable as seed anchors for the first LoRA.
+
+    A model root is a node that some other node consumes via a `model` input but
+    that has no `model` input of its own — i.e. a loader (UNETLoader,
+    CheckpointLoader, GGUF unet loader, ...) that produces MODEL without
+    consuming one. Returns {node_id: model_output_index}.
+    """
+    roots: dict[str, int] = {}
+    for node in workflow.values():
+        if not isinstance(node, dict):
+            continue
+        m = node.get("inputs", {}).get("model")
+        if not (isinstance(m, list) and len(m) >= 2):
+            continue
+        src_id = str(m[0])
+        src = workflow.get(src_id)
+        if not isinstance(src, dict):
+            continue
+        if "model" in (src.get("inputs") or {}):
+            continue  # not a root — it consumes a model itself
+        roots.setdefault(src_id, int(m[1]))
+    return roots
+
+
+def _resolve_added_loras(workflow: dict, added: list[dict]) -> tuple[list[dict] | None, str | None]:
+    """Validate + auto-anchor runtime-added LoRAs before insertion. Returns
+    (resolved, None) on success or (None, error). Fails loud instead of letting
+    _insert_lora_nodes silently drop entries with a bad/missing anchor.
+
+    Each input entry: {lora_name, strength_model?, strength_clip?, class_type?,
+    chain_anchor|anchor?}. `anchor` is an existing LoRA loader node_id; when omitted
+    the LoRA stacks onto the first detected LoRA chain (the backend then walks to its
+    current tail). Power Lora Loader rows are not valid anchors.
+    """
+    # node_id -> class_type for the regular (anchorable) loaders only.
+    anchors = {n["node_id"]: n.get("class_type")
+               for n in _detect_lora_nodes(workflow) if "lora_key" not in n}
+    # Base model loaders (UNETLoader/CheckpointLoader/...) are valid seed anchors
+    # too: with no existing LoRA loader, the first added LoRA splices right after
+    # the model loader so it still applies to the model the sampler consumes.
+    model_roots = _find_model_root_anchors(workflow)
+    valid = {**anchors, **{nid: None for nid in model_roots}}
+    resolved: list[dict] = []
+    for entry in added:
+        anchor = str(entry.get("chain_anchor") or entry.get("anchor") or "").strip()
+        if not anchor:
+            # Prefer an existing LoRA chain; fall back to the base model loader.
+            if anchors:
+                anchor = next(iter(anchors))
+            elif model_roots:
+                anchor = next(iter(model_roots))
+            else:
+                return None, ("Cannot add LoRA: this workflow has no LoRA loader or "
+                              "model loader to anchor onto.")
+        if anchor not in valid:
+            avail = ", ".join(valid) or "none"
+            return None, (f"LoRA anchor '{anchor}' is not a LoRA or model loader node "
+                          f"in this workflow. Valid anchors: {avail}.")
+        lora_name = str(entry.get("lora_name") or "").strip()
+        if not lora_name:
+            return None, "Each added LoRA needs a non-empty lora_name."
+        out = {
+            "chain_anchor": anchor,
+            "class_type": entry.get("class_type") or anchors.get(anchor) or "LoraLoaderModelOnly",
+            "lora_name": lora_name,
+            "strength_model": entry.get("strength_model", 1.0),
+        }
+        if entry.get("strength_clip") is not None:
+            out["strength_clip"] = entry["strength_clip"]
+        resolved.append(out)
+    return resolved, None
 
 
 def _insert_lora_nodes(workflow: dict, added: list[dict]) -> dict:
@@ -1666,10 +2536,17 @@ def _insert_lora_nodes(workflow: dict, added: list[dict]) -> dict:
         if anchor not in workflow:
             continue
         anchor_node = workflow[anchor]
-        if not isinstance(anchor_node, dict) or anchor_node.get("class_type") not in _LORA_CLASS_TYPES:
+        if not isinstance(anchor_node, dict):
+            continue
+        anchor_class = anchor_node.get("class_type")
+        # Anchor may be a LoRA loader (stack onto the chain) or a base model
+        # loader (seed the first LoRA right after it).
+        if anchor_class not in _LORA_CLASS_TYPES and anchor not in _find_model_root_anchors(workflow):
             continue
         tail_id = _walk_to_tail(anchor)
-        class_type = entry.get("class_type") or anchor_node.get("class_type")
+        class_type = entry.get("class_type") or (
+            anchor_class if anchor_class in _LORA_CLASS_TYPES else "LoraLoaderModelOnly"
+        )
         new_id = _alloc_id()
         new_inputs: dict[str, object] = {
             "lora_name": entry.get("lora_name", ""),
@@ -1743,20 +2620,34 @@ def _bypass_lora_nodes(workflow: dict, bypass_node_ids: list[str]) -> dict:
 async def run(request: Request) -> JSONResponse:
     """Submit a ComfyUI workflow via comfy-gen CLI."""
     body = await request.json()
-    workflow = body.get("workflow", {})
-    raw_file_inputs = body.get("file_inputs", {})  # {node_id: {field, media_url}}
-    raw_overrides = body.get("overrides", {})  # {"node_id.param": "value"}
-    bypass_loras = body.get("bypass_loras", [])  # list of node_id strings to bypass
-    added_loras = body.get("added_loras", [])  # list of {chain_anchor, class_type, lora_name, strength_model, strength_clip?}
+    # `... or {}` (not `.get(k, {})`): clients may send explicit JSON null for an
+    # empty field (the MCP does), and a null value bypasses the get() default.
+    workflow = body.get("workflow") or {}
+    raw_file_inputs = body.get("file_inputs") or {}  # {node_id: {field, media_url}}
+    raw_overrides = body.get("overrides") or {}  # {"node_id.param": "value"}
+    bypass_loras = body.get("bypass_loras") or []  # list of node_id strings to bypass
+    added_loras = body.get("added_loras") or []  # list of {chain_anchor, class_type, lora_name, strength_model, strength_clip?}
+    power_lora_overrides = body.get("power_lora_overrides") or []  # list of {node_id, lora_key, on, lora, strength, add?}
     endpoint_id = str(body.get("endpoint_id") or config.RUNPOD_ENDPOINT_ID or "").strip()
+    source = str(body.get("source") or "").strip()  # "mcp" tags jobs for the Artifacts MCP view
+    batch_id = str(body.get("batch_id") or "").strip()  # groups MCP jobs into one growing gallery run
 
-    # Apply LoRA bypass + insertion before processing
-    if bypass_loras or added_loras:
+    # Validate + auto-anchor added LoRAs up front so a bad anchor errors loudly
+    # rather than being silently dropped during insertion.
+    if added_loras:
+        added_loras, lora_err = _resolve_added_loras(workflow, added_loras)
+        if lora_err:
+            return JSONResponse({"ok": False, "error": lora_err}, status_code=400)
+
+    # Apply LoRA bypass + insertion + power-lora overrides before processing
+    if bypass_loras or added_loras or power_lora_overrides:
         workflow = copy.deepcopy(workflow)
         if bypass_loras:
             workflow = _bypass_lora_nodes(workflow, bypass_loras)
         if added_loras:
             workflow = _insert_lora_nodes(workflow, added_loras)
+        if power_lora_overrides:
+            workflow = _apply_power_lora_overrides(workflow, power_lora_overrides)
 
     if not workflow:
         return JSONResponse({"ok": False, "error": "workflow is required"}, status_code=400)
@@ -1795,14 +2686,115 @@ async def run(request: Request) -> JSONResponse:
                 overrides[seed_key] = str(random.randint(0, 2**53))
 
     job_id = str(uuid.uuid4())
+
+    # Log LoRA-chain modifications so an add/bypass leaves a trace (added_loras here
+    # is the RESOLVED list — actual anchor + inserted name — not the raw request).
+    if added_loras:
+        print(f"[comfy-gen] Job {job_id} added_loras: {json.dumps(added_loras, default=str)}", flush=True)
+    if bypass_loras:
+        print(f"[comfy-gen] Job {job_id} bypass_loras: {json.dumps(bypass_loras, default=str)}", flush=True)
+    if power_lora_overrides:
+        print(f"[comfy-gen] Job {job_id} power_lora_overrides: {json.dumps(power_lora_overrides, default=str)}", flush=True)
+
     record = services._new_job_record(job_id, endpoint_id, {"workflow_file": tmp.name})
+    if source:
+        record["source"] = source
+        record["overrides"] = overrides  # live strip shows prompt/settings before completion
+    if batch_id:
+        record["batch_id"] = batch_id
     with state.JOBS_LOCK:
         state.JOBS[job_id] = record
         state._persist_jobs_locked()
 
-    state.EXECUTOR.submit(_run_comfy_job, job_id, tmp.name, file_inputs, overrides, endpoint_id)
+    state.EXECUTOR.submit(_run_comfy_job, job_id, tmp.name, file_inputs, overrides,
+                          endpoint_id, source, batch_id)
+
+    if source == "mcp":
+        _publish_event({"type": "mcp", "job_id": job_id, "batch_id": batch_id, "phase": "start"})
 
     return JSONResponse({"ok": True, "job_id": job_id})
+
+
+def _job_view(job: dict[str, Any]) -> dict[str, Any]:
+    """Compact job shape for the Artifacts MCP live strip."""
+    ov = job.get("overrides") or {}
+    prompt = job.get("prompt") or _prompt_from_overrides(ov)
+    return {
+        "job_id": job.get("job_id"),
+        "status": job.get("status", "UNKNOWN"),
+        "batch_id": job.get("batch_id", ""),
+        "prompt": prompt,
+        "seed": job.get("seed"),
+        "url": job.get("local_image_url") or job.get("local_video_url") or job.get("video_url") or "",
+        "error": job.get("error", ""),
+        "overrides": ov,
+        "progress": job.get("runpod_progress"),
+        "created_at": job.get("created_at"),
+        "updated_at": job.get("updated_at"),
+    }
+
+
+def _prompt_from_overrides(overrides: dict[str, str]) -> str:
+    texts = [v for v in overrides.values() if isinstance(v, str) and len(v) > 40 and " " in v]
+    return max(texts, key=len) if texts else ""
+
+
+@router.get("/jobs")
+def list_jobs(source: str = "", limit: int = 50) -> JSONResponse:
+    """List recent jobs (active in-memory + finished from SQLite), newest first.
+    Pass source=mcp to scope to MCP-submitted jobs (Artifacts MCP view)."""
+    seen: set[str] = set()
+    merged: list[dict[str, Any]] = []
+    with state.JOBS_LOCK:
+        active = [dict(r) for r in state.JOBS.values()]
+    for job in active:
+        if source and job.get("source") != source:
+            continue
+        jid = job.get("job_id")
+        if jid:
+            seen.add(jid)
+        merged.append(job)
+    for job in db.list_jobs(limit=200):
+        if source and job.get("source") != source:
+            continue
+        if job.get("job_id") in seen:
+            continue
+        merged.append(job)
+    merged.sort(key=lambda j: str(j.get("updated_at") or j.get("created_at") or ""), reverse=True)
+    return JSONResponse({"ok": True, "jobs": [_job_view(j) for j in merged[:limit]]})
+
+
+@router.get("/events")
+async def events(request: Request) -> StreamingResponse:
+    """SSE stream for the Artifacts MCP view. Emits a tick whenever an MCP job starts
+    or finishes; the client revalidates its runs/jobs queries on each tick. Heartbeats
+    every 15s keep the connection (and proxies) alive."""
+    loop = asyncio.get_running_loop()
+    q: asyncio.Queue = asyncio.Queue(maxsize=200)
+    sub = (loop, q)
+    with _EVENT_LOCK:
+        _EVENT_SUBSCRIBERS.add(sub)
+
+    async def gen():
+        try:
+            yield "retry: 3000\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event = await asyncio.wait_for(q.get(), timeout=15)
+                    yield f"data: {json.dumps(event)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+        finally:
+            with _EVENT_LOCK:
+                _EVENT_SUBSCRIBERS.discard(sub)
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",  # disable proxy buffering so events flush immediately
+    })
 
 
 @router.get("/status/{job_id}")

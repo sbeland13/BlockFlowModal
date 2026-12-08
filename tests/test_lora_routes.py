@@ -5,6 +5,7 @@ CivitAI API calls mocked via the civitai_client._requests handle.
 """
 from __future__ import annotations
 
+import ast
 import json
 import sys
 from pathlib import Path
@@ -18,6 +19,7 @@ from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from backend import civitai_client, config, lora_metadata, lora_routes, settings_store  # noqa: E402
+from tests.fakes import comfy_gen as comfy_gen_fakes  # noqa: E402
 
 
 @pytest.fixture
@@ -71,6 +73,34 @@ def _resp(status: int, body: dict) -> MagicMock:
     if status >= 400:
         m.raise_for_status.side_effect = RuntimeError(f"http {status}")
     return m
+
+
+def test_settings_mutating_tests_use_isolated_client_fixture() -> None:
+    """Guard against leaking test endpoint/key fixtures into the live Settings DB."""
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    offenders: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or not node.name.startswith("test_"):
+            continue
+        params = {arg.arg for arg in node.args.args}
+        mutates_settings = False
+        for child in ast.walk(node):
+            if not isinstance(child, ast.Call):
+                continue
+            func = child.func
+            if isinstance(func, ast.Name) and func.id == "_configure_endpoint":
+                mutates_settings = True
+            elif (
+                isinstance(func, ast.Attribute)
+                and func.attr in {"set_credential", "set_endpoint"}
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "settings_store"
+            ):
+                mutates_settings = True
+        if mutates_settings and "client" not in params:
+            offenders.append(node.name)
+
+    assert offenders == []
 
 
 # ---- GET /api/loras ----
@@ -131,7 +161,7 @@ def test_sync_shells_out_and_refreshes_cache(client, monkeypatch, tmp_path) -> N
     assert data["stale"] is False
 
 
-def test_fetch_loras_uses_resolved_sidecar_command(monkeypatch, tmp_path) -> None:
+def test_fetch_loras_uses_resolved_sidecar_command(client, monkeypatch, tmp_path) -> None:
     _configure_endpoint()
     settings_store.set_credential("runpod_api_key", "rpa_sidecar")
     sidecar = tmp_path / "venv" / "bin" / "comfy-gen"
@@ -246,6 +276,93 @@ def test_sync_route_passes_settings_runpod_key_to_comfy_gen(client, monkeypatch,
     assert r.json()["loras"][0]["filename"] == "route.safetensors"
     assert captured["env"]["RUNPOD_API_KEY"] == "rpa_sync_route"
     assert "rpa_sync_route" not in captured["args"]
+
+
+def test_fetch_loras_preserves_status_error_from_cli_stdout(client, monkeypatch, tmp_path) -> None:
+    _configure_endpoint()
+    settings_store.set_credential("runpod_api_key", "rpa_sync_error")
+    sidecar = tmp_path / "venv" / "bin" / "comfy-gen"
+    sidecar.parent.mkdir(parents=True)
+    sidecar.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sidecar.chmod(0o755)
+    monkeypatch.setenv("BLOCKFLOW_COMFY_GEN_VENV", str(sidecar.parent.parent))
+    monkeypatch.setattr(config, "COMFY_GEN_INFO_CACHE_PATH", tmp_path / "comfy_gen_info_cache.json")
+    _seed_cache(tmp_path, ["cached.safetensors"])
+
+    monkeypatch.setattr(
+        lora_routes.subprocess,
+        "run",
+        lambda *args, **kwargs: comfy_gen_fakes.run_result(
+            stdout=json.dumps({
+                "status": "error",
+                "error": "Listing loras on network volume timed out",
+            }),
+            stderr="Listing loras on network volume...\n",
+            returncode=1,
+        ),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        lora_routes._fetch_loras_from_comfygen("ep-sidecar")
+
+    assert exc.value.status_code == 502
+    assert "Listing loras on network volume timed out" in exc.value.detail
+    assert _cached_filenames(tmp_path) == ["cached.safetensors"]
+
+
+def test_sync_route_preserves_status_error_from_cli_stdout(client, monkeypatch, tmp_path) -> None:
+    _configure_endpoint()
+    settings_store.set_credential("runpod_api_key", "rpa_sync_route_error")
+    sidecar = tmp_path / "venv" / "bin" / "comfy-gen"
+    sidecar.parent.mkdir(parents=True)
+    sidecar.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sidecar.chmod(0o755)
+    monkeypatch.setenv("BLOCKFLOW_COMFY_GEN_VENV", str(sidecar.parent.parent))
+    monkeypatch.setattr(config, "COMFY_GEN_INFO_CACHE_PATH", tmp_path / "comfy_gen_info_cache.json")
+    _seed_cache(tmp_path, ["cached.safetensors"])
+
+    monkeypatch.setattr(
+        lora_routes.subprocess,
+        "run",
+        lambda *args, **kwargs: comfy_gen_fakes.run_result(
+            stdout=json.dumps({
+                "status": "error",
+                "error": "RunPod API returned 401 while listing loras",
+            }),
+            stderr="Listing loras on network volume...\n",
+            returncode=1,
+        ),
+    )
+
+    r = client.post("/api/loras/sync")
+
+    assert r.status_code == 502
+    assert "RunPod API returned 401 while listing loras" in r.json()["detail"]
+    assert _cached_filenames(tmp_path) == ["cached.safetensors"]
+
+
+def test_fetch_loras_reads_final_json_after_status_lines(client, monkeypatch, tmp_path) -> None:
+    _configure_endpoint()
+    settings_store.set_credential("runpod_api_key", "rpa_sync_mixed")
+    sidecar = tmp_path / "venv" / "bin" / "comfy-gen"
+    sidecar.parent.mkdir(parents=True)
+    sidecar.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sidecar.chmod(0o755)
+    monkeypatch.setenv("BLOCKFLOW_COMFY_GEN_VENV", str(sidecar.parent.parent))
+    monkeypatch.setattr(config, "COMFY_GEN_INFO_CACHE_PATH", tmp_path / "comfy_gen_info_cache.json")
+
+    stdout = "\n".join([
+        "Listing loras on network volume...",
+        json.dumps({"ok": True, "files": [{"filename": "fresh.safetensors"}]}),
+    ])
+    monkeypatch.setattr(
+        lora_routes.subprocess,
+        "run",
+        lambda *args, **kwargs: comfy_gen_fakes.run_result(stdout=stdout, returncode=0),
+    )
+
+    assert lora_routes._fetch_loras_from_comfygen("ep-sidecar") == ["fresh.safetensors"]
+    assert _cached_filenames(tmp_path) == ["fresh.safetensors"]
 
 
 def test_delete_subprocess_passes_settings_runpod_key_via_env_not_argv(client, monkeypatch, tmp_path) -> None:
