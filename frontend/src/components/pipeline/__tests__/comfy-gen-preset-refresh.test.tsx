@@ -210,7 +210,7 @@ describe('ComfyGen preset refresh state', () => {
     const user = userEvent.setup()
     renderBlock()
 
-    expect(await screen.findByText(/ComfyGen endpoint is not set up/i)).toBeInTheDocument()
+    expect(await screen.findByText(/ComfyGen app is not set up/i)).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: /set up comfygen/i }))
 
