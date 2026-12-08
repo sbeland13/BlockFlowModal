@@ -143,19 +143,199 @@ def test_list_treats_malformed_fetched_at_as_stale_cache(client, tmp_path) -> No
     assert data["models"][0]["filename"] == "base.safetensors"
 
 
-def test_sync_lists_each_allowed_folder_and_writes_cache(client, monkeypatch, tmp_path) -> None:
-    _configure_endpoint()
-    settings_store.set_credential("runpod_api_key", "rpa_models_sync")
+def _install_sidecar(tmp_path, monkeypatch) -> None:
     sidecar = tmp_path / "venv" / "bin" / "comfy-gen"
     sidecar.parent.mkdir(parents=True)
     sidecar.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     sidecar.chmod(0o755)
     monkeypatch.setenv("BLOCKFLOW_COMFY_GEN_VENV", str(sidecar.parent.parent))
 
+
+_NO_INVENTORY_STDERR = (
+    "usage: comfy-gen [-h] {init,config,submit,list,info} ...\n"
+    "comfy-gen: error: argument command: invalid choice: 'inventory' "
+    "(choose from 'init', 'config', 'submit', 'list', 'info')\n"
+)
+
+
+def _inventory_file(folder: str, filename: str, size_bytes: int) -> dict:
+    return {
+        "filename": filename,
+        "path": f"/runpod-volume/ComfyUI/models/{folder}/{filename}",
+        "size_bytes": size_bytes,
+        "size_mb": round(size_bytes / (1024 * 1024), 2),
+        "modified_at": "2026-07-14T21:34:58+00:00",
+    }
+
+
+def _inventory_stdout(folders: dict) -> str:
+    return json.dumps({"ok": True, "volume": "vol-1", "root": "ComfyUI/models", "folders": folders})
+
+
+def test_sync_reads_the_volume_inventory_in_one_call_and_lists_every_folder(client, monkeypatch, tmp_path) -> None:
+    _configure_endpoint()
+    _install_sidecar(tmp_path, monkeypatch)
+    calls: list[list[str]] = []
+
+    def fake_run(args, **kwargs):
+        calls.append(list(args[1:]))
+        return comfy_gen_fakes.run_result(stdout=_inventory_stdout({
+            "checkpoints": [_inventory_file("checkpoints", "sdxl.safetensors", 7 * 1024 * 1024)],
+            "clip": [],
+            "loras": [_inventory_file("loras", "styles/ink.safetensors", 1024)],
+            "unet": [_inventory_file("unet", "wan-Q6_K.gguf", 12 * 1024 * 1024)],
+        }))
+
+    monkeypatch.setattr(model_routes.subprocess, "run", fake_run)
+
+    r = client.post("/api/models/sync")
+
+    assert r.status_code == 200
+    assert calls == [["inventory"]]
+    data = r.json()
+    assert data["folders"] == ["checkpoints", "clip", "loras", "unet"]
+    by_key = {(row["folder"], row["filename"]): row for row in data["models"]}
+    assert set(by_key) == {
+        ("checkpoints", "sdxl.safetensors"),
+        ("loras", "styles/ink.safetensors"),
+        ("unet", "wan-Q6_K.gguf"),
+    }
+    assert by_key[("unet", "wan-Q6_K.gguf")]["size_bytes"] == 12 * 1024 * 1024
+    assert by_key[("unet", "wan-Q6_K.gguf")]["path"] == "/runpod-volume/ComfyUI/models/unet/wan-Q6_K.gguf"
+    cache = json.loads((tmp_path / "comfy_gen_info_cache.json").read_text(encoding="utf-8"))
+    assert cache["model_folders"] == ["checkpoints", "clip", "loras", "unet"]
+    assert cache["loras"][0]["filename"] == "styles/ink.safetensors"
+    assert cache["models"]["unet"][0]["filename"] == "wan-Q6_K.gguf"
+    assert cache["models"]["clip"] == []
+
+    listed = client.get("/api/models").json()
+    assert listed["folders"] == ["checkpoints", "clip", "loras", "unet"]
+    assert {(row["folder"], row["filename"]) for row in listed["models"]} == set(by_key)
+
+
+def test_sync_drops_folders_that_are_gone_from_the_volume(client, monkeypatch, tmp_path) -> None:
+    _configure_endpoint()
+    _install_sidecar(tmp_path, monkeypatch)
+    _seed_cache(tmp_path, {
+        "version": 2,
+        "samplers": ["euler"],
+        "schedulers": ["normal"],
+        "loras": [{"filename": "old-lora.safetensors"}],
+        "models": {
+            "checkpoints": [{"filename": "old.safetensors"}],
+            "controlnet": [{"filename": "cn.safetensors"}],
+        },
+        "model_folders": ["checkpoints", "controlnet", "loras"],
+        "fetched_at": 1700000000.0,
+    })
+    monkeypatch.setattr(
+        model_routes.subprocess,
+        "run",
+        lambda args, **kwargs: comfy_gen_fakes.run_result(stdout=_inventory_stdout({
+            "checkpoints": [_inventory_file("checkpoints", "new.safetensors", 10)],
+        })),
+    )
+
+    r = client.post("/api/models/sync")
+
+    assert r.status_code == 200
+    assert r.json()["folders"] == ["checkpoints"]
+    assert [(row["folder"], row["filename"]) for row in r.json()["models"]] == [("checkpoints", "new.safetensors")]
+    cache = json.loads((tmp_path / "comfy_gen_info_cache.json").read_text(encoding="utf-8"))
+    assert cache["model_folders"] == ["checkpoints"]
+    assert set(cache["models"]) == {"checkpoints"}
+    assert cache["loras"] == []
+    assert cache["samplers"] == ["euler"]
+    assert cache["schedulers"] == ["normal"]
+
+
+def test_sync_skips_unsafe_folder_names_and_malformed_files_from_inventory(client, monkeypatch, tmp_path) -> None:
+    _configure_endpoint()
+    _install_sidecar(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        model_routes.subprocess,
+        "run",
+        lambda args, **kwargs: comfy_gen_fakes.run_result(stdout=_inventory_stdout({
+            "..": [_inventory_file("..", "escape.safetensors", 1)],
+            "a/b": [_inventory_file("a/b", "nested.safetensors", 1)],
+            "": [],
+            "vae": [
+                _inventory_file("vae", "ae.safetensors", 1),
+                {"path": "/runpod-volume/ComfyUI/models/vae/nameless.safetensors"},
+                "not-a-dict",
+                _inventory_file("vae", "../escape.safetensors", 1),
+            ],
+            "unet": "not-a-list",
+        })),
+    )
+
+    r = client.post("/api/models/sync")
+
+    assert r.status_code == 200
+    assert r.json()["folders"] == ["vae"]
+    assert [row["filename"] for row in r.json()["models"]] == ["ae.safetensors"]
+
+
+def test_sync_inventory_error_fails_without_falling_back_to_worker_listing(client, monkeypatch, tmp_path) -> None:
+    """A real inventory failure must not trigger the per-folder `list` path:
+    on Modal each of those is a GPU job."""
+    _configure_endpoint()
+    _install_sidecar(tmp_path, monkeypatch)
+    _seed_cache(tmp_path, {
+        "version": 2,
+        "samplers": [],
+        "schedulers": [],
+        "loras": [],
+        "models": {"checkpoints": [{"filename": "cached.safetensors"}]},
+        "fetched_at": 1700000000.0,
+    })
+    calls: list[list[str]] = []
+
+    def fake_run(args, **kwargs):
+        calls.append(list(args[1:]))
+        return comfy_gen_fakes.run_result(
+            stdout=json.dumps({"status": "error", "error": "Modal volume 'vol-1' not found"}),
+            returncode=1,
+        )
+
+    monkeypatch.setattr(model_routes.subprocess, "run", fake_run)
+
+    r = client.post("/api/models/sync")
+
+    assert r.status_code == 502
+    assert "comfy-gen inventory failed: Modal volume 'vol-1' not found" in r.json()["detail"]
+    assert calls == [["inventory"]]
+    cache = json.loads((tmp_path / "comfy_gen_info_cache.json").read_text(encoding="utf-8"))
+    assert cache["models"]["checkpoints"][0]["filename"] == "cached.safetensors"
+    assert "model_folders" not in cache
+
+
+def test_sync_inventory_invalid_json_is_a_502(client, monkeypatch, tmp_path) -> None:
+    _configure_endpoint()
+    _install_sidecar(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        model_routes.subprocess,
+        "run",
+        lambda args, **kwargs: comfy_gen_fakes.run_result(stdout="not json at all", returncode=0),
+    )
+
+    r = client.post("/api/models/sync")
+
+    assert r.status_code == 502
+    assert "invalid JSON" in r.json()["detail"]
+
+
+def test_sync_falls_back_to_per_folder_list_when_comfy_gen_has_no_inventory(client, monkeypatch, tmp_path) -> None:
+    _configure_endpoint()
+    settings_store.set_credential("runpod_api_key", "rpa_models_sync")
+    _install_sidecar(tmp_path, monkeypatch)
+
     calls: list[list[str]] = []
 
     def fake_run(args, **kwargs):
         calls.append(list(args))
+        if args[1] == "inventory":
+            return comfy_gen_fakes.run_result(stderr=_NO_INVENTORY_STDERR, returncode=2)
         folder = args[2]
         return comfy_gen_fakes.run_result(
             stdout=json.dumps({
@@ -175,12 +355,41 @@ def test_sync_lists_each_allowed_folder_and_writes_cache(client, monkeypatch, tm
     r = client.post("/api/models/sync")
 
     assert r.status_code == 200
-    assert [call[1:3] for call in calls] == [["list", folder] for folder in model_routes.ALLOWED_MODEL_FOLDERS]
+    assert calls[0][1:] == ["inventory"]
+    assert [call[1:3] for call in calls[1:]] == [["list", folder] for folder in model_routes.ALLOWED_MODEL_FOLDERS]
     data = json.loads((tmp_path / "comfy_gen_info_cache.json").read_text(encoding="utf-8"))
     assert data["version"] == 2
     assert data["loras"][0]["filename"] == "loras.safetensors"
     assert data["models"]["checkpoints"][0]["filename"] == "checkpoints.safetensors"
+    assert data["model_folders"] == list(model_routes.ALLOWED_MODEL_FOLDERS)
+    assert r.json()["folders"] == list(model_routes.ALLOWED_MODEL_FOLDERS)
     assert {row["folder"] for row in r.json()["models"]} == set(model_routes.ALLOWED_MODEL_FOLDERS)
+
+
+def test_list_returns_the_folders_recorded_by_the_last_inventory_sync(client, tmp_path) -> None:
+    _configure_endpoint()
+    _seed_cache(tmp_path, {
+        "version": 2,
+        "samplers": [],
+        "schedulers": [],
+        "loras": [],
+        "models": {
+            "clip_vision": [{"filename": "clip_vision_h.safetensors", "size_bytes": 5}],
+            "unet": [],
+        },
+        "model_folders": ["clip_vision", "unet"],
+        "fetched_at": time.time(),
+    })
+
+    r = client.get("/api/models")
+
+    assert r.status_code == 200
+    assert r.json()["folders"] == ["clip_vision", "unet"]
+    assert [(row["folder"], row["filename"], row["path"]) for row in r.json()["models"]] == [(
+        "clip_vision",
+        "clip_vision_h.safetensors",
+        "/runpod-volume/ComfyUI/models/clip_vision/clip_vision_h.safetensors",
+    )]
 
 
 def test_sync_preserves_structured_cli_error_from_stdout(client, monkeypatch, tmp_path) -> None:
@@ -399,6 +608,118 @@ def test_delete_uses_canonical_paths_and_cleans_only_lora_metadata(client, monke
     data = json.loads((tmp_path / "comfy_gen_info_cache.json").read_text(encoding="utf-8"))
     assert data["loras"] == []
     assert data["models"]["checkpoints"] == []
+
+
+def test_delete_accepts_inventory_folders_and_subfolder_files(client, monkeypatch, tmp_path) -> None:
+    _configure_endpoint()
+    _seed_cache(tmp_path, {
+        "version": 2,
+        "samplers": [],
+        "schedulers": [],
+        "loras": [{"filename": "styles/ink.safetensors"}, {"filename": "keep.safetensors"}],
+        "models": {"unet": [{"filename": "wan.gguf"}]},
+        "model_folders": ["loras", "unet"],
+        "fetched_at": 1700000000.0,
+    })
+    captured: dict[str, object] = {}
+
+    def fake_delete(items, endpoint_id):
+        captured["items"] = items
+        return [{"path": item["path"], "deleted": True} for item in items]
+
+    monkeypatch.setattr(model_routes, "_delete_subprocess", fake_delete)
+
+    r = client.post("/api/models/delete", json={"items": [
+        {"folder": "unet", "filename": "wan.gguf"},
+        {"folder": "loras", "filename": "styles/ink.safetensors"},
+    ]})
+
+    assert r.status_code == 200
+    assert [item["path"] for item in captured["items"]] == [
+        "/runpod-volume/ComfyUI/models/unet/wan.gguf",
+        "/runpod-volume/ComfyUI/models/loras/styles/ink.safetensors",
+    ]
+    cache = json.loads((tmp_path / "comfy_gen_info_cache.json").read_text(encoding="utf-8"))
+    assert cache["models"]["unet"] == []
+    assert [item["filename"] for item in cache["loras"]] == ["keep.safetensors"]
+    assert cache["model_folders"] == ["loras", "unet"]
+
+
+@pytest.mark.parametrize("item, message", [
+    ({"folder": "controlnet", "filename": "cn.safetensors"}, "folder must be one of"),
+    ({"folder": "../unet", "filename": "wan.gguf"}, "folder must be one of"),
+    ({"folder": "unet", "filename": "../escape.gguf"}, "filename must be"),
+    ({"folder": "unet", "filename": "a//b.gguf"}, "filename must be"),
+    ({"folder": "unet", "filename": "/abs.gguf"}, "filename must be"),
+    ({"folder": "unet", "filename": "a\\b.gguf"}, "filename must be"),
+])
+def test_delete_rejects_unknown_folders_and_unsafe_filenames(client, monkeypatch, tmp_path, item, message) -> None:
+    _configure_endpoint()
+    _seed_cache(tmp_path, {
+        "version": 2,
+        "samplers": [],
+        "schedulers": [],
+        "loras": [],
+        "models": {"unet": [{"filename": "wan.gguf"}]},
+        "model_folders": ["unet"],
+        "fetched_at": 1700000000.0,
+    })
+    monkeypatch.setattr(
+        model_routes, "_delete_subprocess",
+        lambda items, endpoint_id: pytest.fail("delete must not reach comfy-gen"),
+    )
+
+    r = client.post("/api/models/delete", json={"items": [item]})
+
+    assert r.status_code == 400
+    assert message in r.json()["detail"]
+
+
+def test_download_into_an_allowed_folder_missing_from_the_volume_adds_it(client, monkeypatch, tmp_path) -> None:
+    _configure_endpoint()
+    _seed_cache(tmp_path, {
+        "version": 2,
+        "samplers": [],
+        "schedulers": [],
+        "loras": [],
+        "models": {"unet": [{"filename": "wan.gguf"}]},
+        "model_folders": ["unet"],
+        "fetched_at": 1700000000.0,
+    })
+    model_routes._inline_threads_for_tests(monkeypatch)
+    _stub_streaming(monkeypatch)
+
+    r = client.post("/api/models/download", json={
+        "source": "url",
+        "url": "https://example.com/4x-upscale.pth",
+        "folder": "upscale_models",
+    })
+
+    assert r.status_code == 202
+    assert r.json()["state"] == "completed"
+    listed = client.get("/api/models").json()
+    assert listed["folders"] == ["unet", "upscale_models"]
+    assert {(row["folder"], row["filename"]) for row in listed["models"]} == {
+        ("unet", "wan.gguf"),
+        ("upscale_models", "4x-upscale.pth"),
+    }
+
+
+def test_download_destination_stays_limited_to_allowed_folders(client, tmp_path) -> None:
+    """The download dialog keeps its fixed folder list, even for folders the
+    volume has (e.g. unet)."""
+    _configure_endpoint()
+    _seed_cache(tmp_path, {
+        "version": 2, "samplers": [], "schedulers": [], "loras": [],
+        "models": {"unet": []}, "model_folders": ["unet"], "fetched_at": 1700000000.0,
+    })
+
+    r = client.post("/api/models/download", json={
+        "source": "url", "url": "https://example.com/m.gguf", "folder": "unet",
+    })
+
+    assert r.status_code == 400
+    assert "folder must be one of" in r.json()["detail"]
 
 
 def test_delete_partial_failure_keeps_failed_item_in_cache(client, monkeypatch, tmp_path) -> None:

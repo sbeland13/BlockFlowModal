@@ -145,6 +145,101 @@ describe('ModelsPageBody', () => {
     expect(screen.getByText('1 of 2')).toBeInTheDocument()
   })
 
+  test('folder chips and the folder count come from the folders on the volume', async () => {
+    vi.mocked(client.listModels).mockResolvedValue({
+      ...listResponse([
+        row({ filename: 'char.safetensors' }),
+        row({
+          folder: 'unet',
+          filename: 'wan-Q6_K.gguf',
+          path: '/runpod-volume/ComfyUI/models/unet/wan-Q6_K.gguf',
+          source: 'unknown',
+          source_id: null,
+          base_model: null,
+          trigger_words: [],
+        }),
+        row({
+          folder: 'LLM',
+          filename: 'qwen.safetensors',
+          path: '/runpod-volume/ComfyUI/models/LLM/qwen.safetensors',
+          source: 'unknown',
+          source_id: null,
+          base_model: null,
+          trigger_words: [],
+        }),
+      ]),
+      folders: ['clip', 'LLM', 'loras', 'unet'],
+    })
+
+    renderPage()
+
+    expect(await screen.findByText('wan-Q6_K.gguf')).toBeInTheDocument()
+    expect(screen.getByText('4 folders')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^CLIP 0$/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^UNet 1$/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^LoRAs 1$/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^LLM 1$/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Checkpoints/ })).not.toBeInTheDocument()
+    expect(screen.getByText('qwen.safetensors')).toBeInTheDocument()
+  })
+
+  test('URL folder filter accepts a volume folder outside the download set', async () => {
+    window.history.pushState({}, '', '/models?folder=unet')
+    vi.mocked(client.listModels).mockResolvedValue({
+      ...listResponse([
+        row({ filename: 'char.safetensors' }),
+        row({ folder: 'unet', filename: 'wan-Q6_K.gguf', path: '/runpod-volume/ComfyUI/models/unet/wan-Q6_K.gguf' }),
+      ]),
+      folders: ['loras', 'unet'],
+    })
+
+    renderPage()
+
+    expect(await screen.findByText('wan-Q6_K.gguf')).toBeInTheDocument()
+    expect(screen.queryByText('char.safetensors')).not.toBeInTheDocument()
+    expect(screen.getByText('1 of 2')).toBeInTheDocument()
+  })
+
+  test('URL folder filter for a folder not on the volume shows everything', async () => {
+    window.history.pushState({}, '', '/models?folder=controlnet')
+    vi.mocked(client.listModels).mockResolvedValue({
+      ...listResponse([row({ filename: 'char.safetensors' })]),
+      folders: ['loras'],
+    })
+
+    renderPage()
+
+    expect(await screen.findByText('char.safetensors')).toBeInTheDocument()
+    expect(screen.getByText('1 of 1')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^All 1$/ })).toBeInTheDocument()
+  })
+
+  test('deleting a file from a volume-only folder sends it to the client', async () => {
+    vi.mocked(client.listModels).mockResolvedValue({
+      ...listResponse([
+        row({ folder: 'unet', filename: 'wan-Q6_K.gguf', path: '/runpod-volume/ComfyUI/models/unet/wan-Q6_K.gguf' }),
+      ]),
+      folders: ['unet'],
+    })
+    vi.mocked(client.deleteModels).mockResolvedValue({
+      results: [{ folder: 'unet', filename: 'wan-Q6_K.gguf', path: '/p', deleted: true, error: null }],
+    })
+    const user = userEvent.setup()
+
+    renderPage()
+    await screen.findByText('wan-Q6_K.gguf')
+    await user.click(screen.getByRole('button', { name: /More actions/i }))
+    await user.click(screen.getByRole('menuitem', { name: /Delete/i }))
+    await user.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: /^Delete$/i }))
+
+    await waitFor(() => {
+      expect(client.deleteModels).toHaveBeenCalledWith([{ folder: 'unet', filename: 'wan-Q6_K.gguf' }])
+    })
+    await waitFor(() => {
+      expect(screen.queryByText('wan-Q6_K.gguf')).not.toBeInTheDocument()
+    })
+  })
+
   test('stale cache shows cached inventory and triggers one background sync', async () => {
     vi.mocked(client.listModels).mockResolvedValue(listResponse([
       row({ filename: 'cached.safetensors' }),
