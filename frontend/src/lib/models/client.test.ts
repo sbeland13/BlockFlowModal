@@ -7,7 +7,8 @@ import {
   getDownloadProgress,
   listModels,
   NoEndpointError,
-  parseModelFolder,
+  parseDownloadFolder,
+  parseFolderName,
   syncModels,
   clearDownloadState,
 } from './client'
@@ -37,10 +38,20 @@ describe('models client', () => {
     ])
   })
 
-  test('parseModelFolder accepts only allowed folder names', () => {
-    expect(parseModelFolder('loras')).toBe('loras')
-    expect(parseModelFolder('../loras')).toBeNull()
-    expect(parseModelFolder('controlnet')).toBeNull()
+  test('parseDownloadFolder accepts only the download destination folders', () => {
+    expect(parseDownloadFolder('loras')).toBe('loras')
+    expect(parseDownloadFolder('../loras')).toBeNull()
+    expect(parseDownloadFolder('controlnet')).toBeNull()
+  })
+
+  test('parseFolderName accepts any safe volume folder name', () => {
+    expect(parseFolderName('unet')).toBe('unet')
+    expect(parseFolderName('clip_vision')).toBe('clip_vision')
+    expect(parseFolderName('LLM')).toBe('LLM')
+    expect(parseFolderName('sams 2.1')).toBe('sams 2.1')
+    for (const bad of ['', '.', '..', '../loras', 'a/b', 'a\\b', '-x', null, undefined]) {
+      expect(parseFolderName(bad)).toBeNull()
+    }
   })
 
   test('listModels throws NoEndpointError on endpoint 409 detail', async () => {
@@ -150,6 +161,31 @@ describe('models client', () => {
         ],
       }),
     })
+  })
+
+  test('deleteModels sends volume folders outside the download set and subfolder files', async () => {
+    mockFetch(200, { results: [] })
+
+    await deleteModels([
+      { folder: 'unet', filename: 'wan-Q6_K.gguf' },
+      { folder: 'loras', filename: 'styles/ink.safetensors' },
+    ])
+
+    expect(fetch).toHaveBeenCalledWith('/api/models/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [
+          { folder: 'unet', filename: 'wan-Q6_K.gguf' },
+          { folder: 'loras', filename: 'styles/ink.safetensors' },
+        ],
+      }),
+    })
+  })
+
+  test('deleteModels rejects unsafe folder names before fetch', async () => {
+    await expect(deleteModels([{ folder: '../unet', filename: 'x.gguf' }])).rejects.toThrow(/Invalid model folder/)
+    expect(fetch).not.toHaveBeenCalled()
   })
 
   test('progress and clear use the model download routes', async () => {

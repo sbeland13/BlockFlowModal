@@ -46,8 +46,10 @@ import {
   getDownloadProgress,
   listModels,
   NoEndpointError,
-  parseModelFolder,
+  parseDownloadFolder,
+  parseFolderName,
   syncModels,
+  type DownloadFolder,
   type ModelDownloadProgress,
   type ModelFolder,
   type ModelRow,
@@ -67,17 +69,37 @@ const INITIAL_FILTERS: FilterState = { folder: '', query: '', source: '' }
 
 function initialFiltersFromLocation(): FilterState {
   if (typeof window === 'undefined') return INITIAL_FILTERS
-  const folder = parseModelFolder(new URLSearchParams(window.location.search).get('folder') ?? '')
+  const folder = parseFolderName(new URLSearchParams(window.location.search).get('folder'))
   return folder ? { ...INITIAL_FILTERS, folder } : INITIAL_FILTERS
 }
 
-const FOLDER_LABELS: Record<ModelFolder, string> = {
+// Friendly names for common ComfyUI folders; any other folder shows its name.
+const FOLDER_LABELS: Record<string, string> = {
   diffusion_models: 'Diffusion Models',
   loras: 'LoRAs',
   text_encoders: 'Text Encoders',
   vae: 'VAE',
   upscale_models: 'Upscale Models',
   checkpoints: 'Checkpoints',
+  unet: 'UNet',
+  clip: 'CLIP',
+  clip_vision: 'CLIP Vision',
+  controlnet: 'ControlNet',
+  embeddings: 'Embeddings',
+  detection: 'Detection',
+}
+
+function folderLabel(folder: ModelFolder): string {
+  return FOLDER_LABELS[folder] ?? folder
+}
+
+/** Listed folders first, then any folder a row names that the list lacks. */
+function orderedFolders(data: ModelsListResponse | null): ModelFolder[] {
+  const folders = [...(data?.folders ?? [])]
+  for (const row of data?.models ?? []) {
+    if (!folders.includes(row.folder)) folders.push(row.folder)
+  }
+  return folders
 }
 
 type DeleteTarget = {
@@ -143,12 +165,17 @@ export function ModelsPageBody() {
     }
   }, [])
 
+  const folders = useMemo(() => orderedFolders(data), [data])
+
+  // A URL folder the volume does not have filters nothing.
+  const activeFolder: '' | ModelFolder = filters.folder && folders.includes(filters.folder) ? filters.folder : ''
+
   const folderCounts = useMemo(() => {
     const counts = new Map<ModelFolder, number>()
-    for (const folder of ALLOWED_MODEL_FOLDERS) counts.set(folder, 0)
+    for (const folder of folders) counts.set(folder, 0)
     for (const row of data?.models ?? []) counts.set(row.folder, (counts.get(row.folder) ?? 0) + 1)
     return counts
-  }, [data])
+  }, [data, folders])
 
   const totalBytes = useMemo(
     () => (data?.models ?? []).reduce((acc, row) => acc + (row.size_bytes ?? 0), 0),
@@ -158,7 +185,7 @@ export function ModelsPageBody() {
   const filtered = useMemo(() => {
     const q = filters.query.trim().toLowerCase()
     return (data?.models ?? []).filter((row) => {
-      if (filters.folder && row.folder !== filters.folder) return false
+      if (activeFolder && row.folder !== activeFolder) return false
       if (filters.source && row.source !== filters.source) return false
       if (q) {
         const haystack = [
@@ -174,7 +201,7 @@ export function ModelsPageBody() {
       }
       return true
     })
-  }, [data, filters])
+  }, [data, filters, activeFolder])
 
   const selectedRows = useMemo(
     () => (data?.models ?? []).filter((row) => selected.has(modelKey(row))),
@@ -266,7 +293,7 @@ export function ModelsPageBody() {
                   {syncing ? 'Syncing' : 'Sync all'}
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>Re-read every allowed model folder from the endpoint.</TooltipContent>
+              <TooltipContent>Re-read every model folder from the endpoint.</TooltipContent>
             </Tooltip>
           </>
         }
@@ -276,7 +303,7 @@ export function ModelsPageBody() {
       <section className="mt-5 grid gap-3 sm:grid-cols-3">
         <Metric label="Inventory" value={`${data?.models.length ?? 0} files`} />
         <Metric label="Disk seen" value={formatBytes(totalBytes)} />
-        <Metric label="Folders" value={`${ALLOWED_MODEL_FOLDERS.length} allowed`} />
+        <Metric label="Folders" value={`${folders.length} folders`} />
       </section>
 
       {data?.stale && (
@@ -292,20 +319,20 @@ export function ModelsPageBody() {
           <Button
             type="button"
             size="sm"
-            variant={filters.folder === '' ? 'default' : 'outline'}
+            variant={activeFolder === '' ? 'default' : 'outline'}
             onClick={() => setFilters((cur) => ({ ...cur, folder: '' }))}
           >
             All {(data?.models.length ?? 0)}
           </Button>
-          {ALLOWED_MODEL_FOLDERS.map((folder) => (
+          {folders.map((folder) => (
             <Button
               key={folder}
               type="button"
               size="sm"
-              variant={filters.folder === folder ? 'default' : 'outline'}
+              variant={activeFolder === folder ? 'default' : 'outline'}
               onClick={() => setFilters((cur) => ({ ...cur, folder }))}
             >
-              {FOLDER_LABELS[folder]} {folderCounts.get(folder) ?? 0}
+              {folderLabel(folder)} {folderCounts.get(folder) ?? 0}
             </Button>
           ))}
         </div>
@@ -370,6 +397,7 @@ export function ModelsPageBody() {
         ) : (
           <InventoryTable
             rows={filtered}
+            folders={folders}
             selected={selected}
             onToggle={toggleOne}
             onDelete={(rows) => requestDelete(rows)}
@@ -418,15 +446,16 @@ function Metric({ label, value }: { label: string; value: string }) {
 }
 
 function InventoryTable({
-  rows, selected, onToggle, onDelete, disabled,
+  rows, folders, selected, onToggle, onDelete, disabled,
 }: {
   rows: ModelRow[]
+  folders: ModelFolder[]
   selected: Set<string>
   onToggle: (row: ModelRow) => void
   onDelete: (rows: ModelRow[]) => void
   disabled: boolean
 }) {
-  const displayRows = useMemo(() => buildDisplayRows(rows), [rows])
+  const displayRows = useMemo(() => buildDisplayRows(rows, folders), [rows, folders])
   return (
     <table className="w-full border-collapse text-sm">
       <thead className="bg-card/95 text-xs uppercase text-muted-foreground">
@@ -446,7 +475,7 @@ function InventoryTable({
             return (
               <tr key={`folder:${item.folder}`} className="border-y border-border/60 bg-muted/20">
                 <td colSpan={7} className="px-3 py-2 font-medium">
-                  {FOLDER_LABELS[item.folder]} <span className="text-muted-foreground">/ {item.count} files / {formatBytes(item.bytes)}</span>
+                  {folderLabel(item.folder)} <span className="text-muted-foreground">/ {item.count} files / {formatBytes(item.bytes)}</span>
                 </td>
               </tr>
             )
@@ -602,9 +631,9 @@ type DisplayItem =
   | { kind: 'family'; folder: 'loras'; stem: string; latest: ModelRow; members: ModelRow[]; bytes: number }
   | { kind: 'row'; row: ModelRow }
 
-function buildDisplayRows(rows: ModelRow[]): DisplayItem[] {
+function buildDisplayRows(rows: ModelRow[], folders: ModelFolder[]): DisplayItem[] {
   const out: DisplayItem[] = []
-  for (const folder of ALLOWED_MODEL_FOLDERS) {
+  for (const folder of folders) {
     const folderRows = rows.filter((row) => row.folder === folder)
     if (folderRows.length === 0) continue
     out.push({
@@ -657,7 +686,7 @@ function DownloadDialog({
   onOpenChange: (open: boolean) => void
   onDownloaded: () => void
 }) {
-  const [folder, setFolder] = useState<ModelFolder>('loras')
+  const [folder, setFolder] = useState<DownloadFolder>('loras')
   const [input, setInput] = useState('')
   const [filename, setFilename] = useState('')
   const [busy, setBusy] = useState(false)
@@ -749,7 +778,7 @@ function DownloadDialog({
               </label>
               <Select
                 value={folder}
-                onValueChange={(val) => setFolder(parseModelFolder(val) ?? 'loras')}
+                onValueChange={(val) => setFolder(parseDownloadFolder(val) ?? 'loras')}
               >
                 <SelectTrigger id="download-folder" aria-label="Destination folder">
                   <SelectValue />

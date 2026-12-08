@@ -1,3 +1,4 @@
+/** Folders the Add model dialog can download into. */
 export const ALLOWED_MODEL_FOLDERS = [
   'diffusion_models',
   'loras',
@@ -7,7 +8,9 @@ export const ALLOWED_MODEL_FOLDERS = [
   'checkpoints',
 ] as const
 
-export type ModelFolder = typeof ALLOWED_MODEL_FOLDERS[number]
+export type DownloadFolder = typeof ALLOWED_MODEL_FOLDERS[number]
+/** Any folder under ComfyUI/models on the volume, as the last sync found it. */
+export type ModelFolder = string
 export type ModelSource = 'civitai' | 'hf' | 'url' | 'unknown'
 
 export type ModelRow = {
@@ -32,8 +35,8 @@ export type ModelsListResponse = {
 }
 
 export type ModelDownloadRequest =
-  | { source: 'civitai'; version_id: number; folder: ModelFolder | string; filename?: string; base_model?: string }
-  | { source: 'url'; url: string; folder: ModelFolder | string; filename?: string; base_model?: string }
+  | { source: 'civitai'; version_id: number; folder: DownloadFolder | string; filename?: string; base_model?: string }
+  | { source: 'url'; url: string; folder: DownloadFolder | string; filename?: string; base_model?: string }
 
 export type ModelDownloadState = 'idle' | 'queued' | 'running' | 'completed' | 'error'
 
@@ -52,7 +55,7 @@ export type ModelDownloadProgress = {
 }
 
 export type ModelDeleteItem = {
-  folder: ModelFolder | string
+  folder: ModelFolder
   filename: string
 }
 
@@ -72,12 +75,25 @@ export class NoEndpointError extends Error {
   }
 }
 
-export function parseModelFolder(value: string | null | undefined): ModelFolder | null {
-  return ALLOWED_MODEL_FOLDERS.includes(value as ModelFolder) ? (value as ModelFolder) : null
+export function parseDownloadFolder(value: string | null | undefined): DownloadFolder | null {
+  return ALLOWED_MODEL_FOLDERS.includes(value as DownloadFolder) ? (value as DownloadFolder) : null
 }
 
-function assertFolder(value: string): ModelFolder {
-  const parsed = parseModelFolder(value)
+// Same rule as the backend's _SAFE_FOLDER_RE: one path segment, no traversal.
+const SAFE_FOLDER_RE = /^[A-Za-z0-9][A-Za-z0-9._ -]*$/
+
+export function parseFolderName(value: string | null | undefined): ModelFolder | null {
+  return typeof value === 'string' && SAFE_FOLDER_RE.test(value) ? value : null
+}
+
+function assertDownloadFolder(value: string): DownloadFolder {
+  const parsed = parseDownloadFolder(value)
+  if (!parsed) throw new Error(`Invalid model folder: ${value}`)
+  return parsed
+}
+
+function assertFolderName(value: string): ModelFolder {
+  const parsed = parseFolderName(value)
   if (!parsed) throw new Error(`Invalid model folder: ${value}`)
   return parsed
 }
@@ -119,7 +135,7 @@ export async function syncModels(): Promise<ModelsListResponse> {
 }
 
 export async function downloadModel(req: ModelDownloadRequest): Promise<ModelDownloadProgress> {
-  const folder = assertFolder(req.folder)
+  const folder = assertDownloadFolder(req.folder)
   const body = { ...req, folder }
   const res = await fetch('/api/models/download', {
     method: 'POST',
@@ -143,7 +159,7 @@ export async function clearDownloadState(): Promise<void> {
 
 export async function deleteModels(items: ModelDeleteItem[]): Promise<{ results: ModelDeleteResult[] }> {
   const normalized = items.map((item) => ({
-    folder: assertFolder(item.folder),
+    folder: assertFolderName(item.folder),
     filename: item.filename,
   }))
   const res = await fetch('/api/models/delete', {

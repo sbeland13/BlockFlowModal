@@ -1,7 +1,7 @@
 """HTTP routes for generalized endpoint model management.
 
-GET    /api/models                       list cached model files across allowed folders
-POST   /api/models/sync                  refresh every allowed folder from comfy-gen
+GET    /api/models                       list cached model files by volume folder
+POST   /api/models/sync                  refresh the inventory from comfy-gen
 POST   /api/models/download              kick off async download to a selected folder
 GET    /api/models/download/progress     poll current download state
 POST   /api/models/download/clear        reset terminal state for next submit
@@ -11,6 +11,13 @@ The route intentionally stays a thin orchestrator. comfy-gen and the endpoint
 own CivitAI/HF/direct download behavior; BlockFlow validates the destination
 folder, starts the job, tracks progress, and keeps the local inventory cache in
 sync.
+
+Sync prefers `comfy-gen inventory`, which reads every folder under
+ComfyUI/models on the Modal Volume in one call without starting a worker. A
+comfy-gen without that command (upstream RunPod builds) falls back to one
+`comfy-gen list <folder>` per ALLOWED_MODEL_FOLDERS entry. The folders found by
+the last sync are cached as `model_folders` and drive the listed folders and
+what delete accepts; download destinations stay ALLOWED_MODEL_FOLDERS.
 """
 from __future__ import annotations
 
@@ -50,6 +57,7 @@ ALLOWED_MODEL_FOLDERS = (
 )
 
 _DEST_ROOT = "/runpod-volume/ComfyUI/models"
+_SAFE_FOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]*$")
 _SUBPROCESS_TIMEOUT_SEC = 120
 _DOWNLOAD_TIMEOUT_SEC = 30 * 60
 _LOG_TAIL_MAXLEN = 30
@@ -159,6 +167,19 @@ def _validate_folder(folder: str) -> str:
     return folder
 
 
+def _is_safe_folder(folder: Any) -> bool:
+    return isinstance(folder, str) and folder not in {".", ".."} and bool(_SAFE_FOLDER_RE.match(folder))
+
+
+def _validate_listed_folder(folder: str) -> str:
+    """Delete may target any folder the last sync found, plus the download set."""
+    known = _cache_folders(_read_cache_file()[0])
+    allowed = list(dict.fromkeys([*known, *ALLOWED_MODEL_FOLDERS]))
+    if not _is_safe_folder(folder) or folder not in allowed:
+        raise HTTPException(status_code=400, detail=f"folder must be one of: {', '.join(allowed)}")
+    return folder
+
+
 def _validate_filename(filename: str) -> str:
     clean = filename.strip()
     if not clean or "/" in clean or "\\" in clean or clean in {".", ".."}:
@@ -166,8 +187,30 @@ def _validate_filename(filename: str) -> str:
     return clean
 
 
+def _is_safe_relative_filename(filename: Any) -> bool:
+    if not isinstance(filename, str) or not filename or "\\" in filename:
+        return False
+    return all(part and part not in {".", ".."} for part in filename.split("/"))
+
+
+def _validate_relative_filename(filename: str) -> str:
+    """A file inside a model folder; may sit in a subfolder (styles/ink.safetensors)."""
+    clean = filename.strip()
+    if not _is_safe_relative_filename(clean):
+        raise HTTPException(status_code=400, detail="filename must be a model file path inside its folder")
+    return clean
+
+
 def _canonical_path(folder: str, filename: str) -> str:
-    return f"{_DEST_ROOT}/{_validate_folder(folder)}/{_validate_filename(filename)}"
+    return f"{_DEST_ROOT}/{folder}/{filename}"
+
+
+def _cache_folders(data: dict[str, Any]) -> list[str]:
+    """Folders from the last inventory sync; the fixed set for older caches."""
+    folders = data.get("model_folders") if data.get("version") == 2 else None
+    if not isinstance(folders, list):
+        return list(ALLOWED_MODEL_FOLDERS)
+    return list(dict.fromkeys(f for f in folders if _is_safe_folder(f)))
 
 
 def _read_cache_file() -> tuple[dict[str, Any], float | None]:
@@ -225,11 +268,12 @@ def _model_row_from_detail(folder: str, detail: dict[str, Any]) -> dict[str, Any
     }
 
 
-def _cached_models_response() -> tuple[list[dict[str, Any]], list[str], float | None]:
+def _cached_models_response() -> tuple[list[dict[str, Any]], list[str], float | None, list[str]]:
     data, fetched_at = _read_cache_file()
+    folders = _cache_folders(data)
     rows: list[dict[str, Any]] = []
     pruned: list[str] = []
-    for folder in ALLOWED_MODEL_FOLDERS:
+    for folder in folders:
         details = _details_from_cache(data, folder)
         if folder == "loras":
             detail_by_name = {str(d["filename"]): d for d in details}
@@ -249,10 +293,19 @@ def _cached_models_response() -> tuple[list[dict[str, Any]], list[str], float | 
                 rows.append(row)
         else:
             rows.extend(_model_row_from_detail(folder, d) for d in details)
-    return (rows, pruned, fetched_at)
+    return (rows, pruned, fetched_at, folders)
 
 
-def _write_cached_models(folder_details: dict[str, list[dict[str, Any]]], fetched_at: float | None = None) -> None:
+def _write_cached_models(
+    folder_details: dict[str, list[dict[str, Any]]],
+    fetched_at: float | None = None,
+    *,
+    folders: list[str],
+) -> None:
+    """Store `folders` as the complete folder set; folders not listed are dropped.
+
+    A folder missing from `folder_details` keeps its cached files.
+    """
     with _cache_lock:
         path = config.COMFY_GEN_INFO_CACHE_PATH
         data: dict[str, Any] = {}
@@ -261,17 +314,22 @@ def _write_cached_models(folder_details: dict[str, list[dict[str, Any]]], fetche
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
                 data = {}
+        if not isinstance(data, dict):
+            data = {}
 
         data["version"] = 2
         data.setdefault("samplers", [])
         data.setdefault("schedulers", [])
-        data["loras"] = folder_details.get("loras", _details_from_cache(data, "loras"))
-        models = data.get("models") if isinstance(data.get("models"), dict) else {}
-        for folder in ALLOWED_MODEL_FOLDERS:
-            if folder == "loras":
-                continue
-            models[folder] = folder_details.get(folder, _details_from_cache(data, folder))
-        data["models"] = models
+        if "loras" in folders:
+            data["loras"] = folder_details.get("loras", _details_from_cache(data, "loras"))
+        else:
+            data["loras"] = []
+        data["models"] = {
+            folder: folder_details.get(folder, _details_from_cache(data, folder))
+            for folder in folders
+            if folder != "loras"
+        }
+        data["model_folders"] = list(folders)
         if fetched_at is not None:
             data["fetched_at"] = fetched_at
         data.setdefault("fetched_at", time.time())
@@ -326,8 +384,73 @@ def _list_folder_from_comfygen(folder: str, endpoint_id: str) -> list[dict[str, 
     return _extract_files(data)
 
 
-def _sync_all_folders(endpoint_id: str) -> dict[str, list[dict[str, Any]]]:
-    return {folder: _list_folder_from_comfygen(folder, endpoint_id) for folder in ALLOWED_MODEL_FOLDERS}
+class _InventoryUnsupported(Exception):
+    """The installed comfy-gen has no `inventory` command."""
+
+
+def _parse_inventory(data: Any) -> dict[str, list[dict[str, Any]]]:
+    raw = data.get("folders") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=502, detail="comfy-gen inventory returned no folders")
+    out: dict[str, list[dict[str, Any]]] = {}
+    for folder in sorted(raw):
+        files = raw[folder]
+        if not _is_safe_folder(folder) or not isinstance(files, list):
+            continue
+        out[folder] = [
+            dict(item) for item in files
+            if isinstance(item, dict) and _is_safe_relative_filename(item.get("filename"))
+        ]
+    return out
+
+
+def _inventory_from_comfygen(endpoint_id: str) -> dict[str, list[dict[str, Any]]]:
+    """Every folder under ComfyUI/models on the volume, read in one call."""
+    try:
+        comfy_gen = comfy_gen_cli.resolve_comfy_gen()
+    except comfy_gen_cli.ComfyGenNotFound as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    with _comfy_gen_subprocess_env(endpoint_id) as env:
+        proc = subprocess.run(
+            comfy_gen.command("inventory"),
+            capture_output=True, text=True, timeout=_SUBPROCESS_TIMEOUT_SEC, env=env,
+        )
+    if proc.returncode == 2 and "invalid choice" in (proc.stderr or "") and not proc.stdout.strip():
+        raise _InventoryUnsupported()
+    data: Any | None = None
+    parse_error: json.JSONDecodeError | None = None
+    if proc.stdout.strip():
+        try:
+            data = _loads_comfy_gen_stdout(proc.stdout)
+        except json.JSONDecodeError as exc:
+            parse_error = exc
+    if data is not None:
+        message = _comfy_gen_error_message(data)
+        if message is not None:
+            raise HTTPException(status_code=502, detail=f"comfy-gen inventory failed: {message}")
+    if proc.returncode != 0:
+        raise HTTPException(
+            status_code=502,
+            detail=f"comfy-gen inventory failed: {(proc.stderr or proc.stdout).strip()[:500]}",
+        )
+    if data is None:
+        if parse_error is not None:
+            raise HTTPException(status_code=502, detail=f"comfy-gen returned invalid JSON: {parse_error}") from parse_error
+        raise HTTPException(status_code=502, detail="comfy-gen returned empty output")
+    return _parse_inventory(data)
+
+
+def _sync_all_folders(endpoint_id: str) -> tuple[dict[str, list[dict[str, Any]]], list[str]]:
+    """Return (files by folder, folder list) for the whole volume.
+
+    Only a comfy-gen without `inventory` falls back to per-folder `list`; any
+    other inventory error is raised, since on Modal each `list` is a GPU job.
+    """
+    try:
+        details = _inventory_from_comfygen(endpoint_id)
+    except _InventoryUnsupported:
+        details = {folder: _list_folder_from_comfygen(folder, endpoint_id) for folder in ALLOWED_MODEL_FOLDERS}
+    return (details, list(details))
 
 
 def _delete_subprocess(items: list[dict[str, str]], endpoint_id: str) -> list[dict[str, Any]]:
@@ -442,33 +565,38 @@ def _filename_from_url(url: str) -> str:
 
 def _append_to_cache(folder: str, filename: str) -> None:
     data, fetched_at = _read_cache_file()
-    details = {f: _details_from_cache(data, f) for f in ALLOWED_MODEL_FOLDERS}
+    folders = _cache_folders(data)
+    if folder not in folders:
+        folders = sorted([*folders, folder])
+    details = {f: _details_from_cache(data, f) for f in folders}
     existing = {str(item["filename"]) for item in details[folder] if item.get("filename")}
     if filename not in existing:
         details[folder].append({"filename": filename, "path": _canonical_path(folder, filename)})
-    _write_cached_models(details, fetched_at=fetched_at)
+    _write_cached_models(details, fetched_at=fetched_at, folders=folders)
 
 
 def _remove_deleted_from_cache(deleted: list[tuple[str, str]]) -> None:
     if not deleted:
         return
     data, fetched_at = _read_cache_file()
-    details = {f: _details_from_cache(data, f) for f in ALLOWED_MODEL_FOLDERS}
+    folders = _cache_folders(data)
+    details = {f: _details_from_cache(data, f) for f in folders}
     by_folder: dict[str, set[str]] = {}
     for folder, filename in deleted:
         by_folder.setdefault(folder, set()).add(filename)
     for folder, names in by_folder.items():
-        details[folder] = [item for item in details[folder] if str(item.get("filename")) not in names]
-    _write_cached_models(details, fetched_at=fetched_at)
+        if folder in details:
+            details[folder] = [item for item in details[folder] if str(item.get("filename")) not in names]
+    _write_cached_models(details, fetched_at=fetched_at, folders=folders)
 
 
 @router.get("/api/models")
 def list_models_route() -> JSONResponse:
     _endpoint_id_or_409()
-    rows, pruned, fetched_at = _cached_models_response()
+    rows, pruned, fetched_at, folders = _cached_models_response()
     stale = fetched_at is None or (time.time() - fetched_at) > CACHE_STALE_AFTER_SEC
     return JSONResponse({
-        "folders": list(ALLOWED_MODEL_FOLDERS),
+        "folders": folders,
         "models": rows,
         "pruned": pruned,
         "fetched_at": fetched_at,
@@ -480,11 +608,11 @@ def list_models_route() -> JSONResponse:
 def sync_models_route() -> JSONResponse:
     endpoint_id = _endpoint_id_or_409()
     fetched_at = time.time()
-    folder_details = _sync_all_folders(endpoint_id)
-    _write_cached_models(folder_details, fetched_at=fetched_at)
-    rows, pruned, _ = _cached_models_response()
+    folder_details, folders = _sync_all_folders(endpoint_id)
+    _write_cached_models(folder_details, fetched_at=fetched_at, folders=folders)
+    rows, pruned, _, folders = _cached_models_response()
     return JSONResponse({
-        "folders": list(ALLOWED_MODEL_FOLDERS),
+        "folders": folders,
         "models": rows,
         "pruned": pruned,
         "fetched_at": fetched_at,
@@ -497,12 +625,11 @@ def delete_models_route(body: ModelDeleteRequest) -> JSONResponse:
     endpoint_id = _endpoint_id_or_409()
     if not body.items:
         raise HTTPException(status_code=400, detail="items must be non-empty")
-    items = [
-        {"folder": _validate_folder(item.folder),
-         "filename": _validate_filename(item.filename),
-         "path": _canonical_path(item.folder, item.filename)}
-        for item in body.items
-    ]
+    items = []
+    for item in body.items:
+        folder = _validate_listed_folder(item.folder)
+        filename = _validate_relative_filename(item.filename)
+        items.append({"folder": folder, "filename": filename, "path": _canonical_path(folder, filename)})
     results = _delete_subprocess(items, endpoint_id)
     deleted: list[tuple[str, str]] = []
     out: list[dict[str, Any]] = []
@@ -547,7 +674,7 @@ def _folder_from_path(path: str) -> str | None:
     if not path.startswith(prefix):
         return None
     folder = path[len(prefix):].split("/", 1)[0]
-    return folder if folder in ALLOWED_MODEL_FOLDERS else None
+    return folder if folder in _cache_folders(_read_cache_file()[0]) else None
 
 
 @router.post("/api/models/download")
