@@ -322,6 +322,9 @@ interface RowProps {
 function EndpointRow({ definition, record, loaded, preflight, onSetUp, onTearDown, onRecreate }: RowProps) {
   const configured = record !== null
   const preflightReady = preflight?.ready === true
+  // Recreate only needs to reach the wizard's attach path, which Modal-only
+  // setups (no RunPod key) can use once storage is validated.
+  const attachReady = preflightReady || preflight?.attach_ready === true
   const gateOnPreflight = definition.type === 'comfygen'
   const setUpBlocked = configured
   const setUpTitle = configured
@@ -329,10 +332,10 @@ function EndpointRow({ definition, record, loaded, preflight, onSetUp, onTearDow
     : gateOnPreflight && preflight && !preflightReady
     ? 'Open the setup wizard to review missing credentials'
     : 'Launch the setup wizard'
-  const recreateBlocked = !configured || (gateOnPreflight && !preflightReady)
+  const recreateBlocked = !configured || (gateOnPreflight && !attachReady)
   const recreateTitle = !configured
     ? 'Nothing to recreate'
-    : gateOnPreflight && !preflightReady
+    : gateOnPreflight && !attachReady
     ? 'Validate credentials in Settings → Credentials first'
     : 'Tear down + re-launch setup wizard'
 

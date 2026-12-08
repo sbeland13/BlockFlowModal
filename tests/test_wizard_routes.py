@@ -270,6 +270,70 @@ def test_preflight_credentials_missing_overrides_validation(client):
     assert body["services"]["r2"]["status"] == "credentials_missing"
 
 
+# === Modal-only attach readiness =============================================
+#
+# A ComfyGen Modal app needs no RunPod key: attach checks the app through the
+# comfy-gen CLI. `ready` keeps meaning "can provision a RunPod endpoint";
+# `attach_ready` means "can attach an existing app/endpoint" and needs only R2.
+
+def _r2_only_configured() -> None:
+    settings_store.set_credential("r2_endpoint_url", "https://x.r2.cloudflarestorage.com")
+    settings_store.set_credential("r2_access_key_id", "AKIA_TEST")
+    settings_store.set_credential("r2_secret_access_key", "sekret")
+    settings_store.set_credential("r2_bucket", "my-bucket")
+
+
+def test_preflight_attach_ready_without_runpod_key_when_r2_validated(client):
+    _r2_only_configured()
+    _stamp_validation("r2", ok=True, validated_at=_iso(0))
+
+    body = client.get("/api/wizard/comfygen/preflight").json()
+
+    assert body["ready"] is False
+    assert body["attach_ready"] is True
+    assert body["missing"] == ["runpod_api_key"]
+    assert body["services"]["runpod"]["status"] == "credentials_missing"
+    assert body["services"]["r2"]["status"] == "valid"
+
+
+def test_preflight_attach_ready_when_fully_ready(client, all_creds_validated):
+    body = client.get("/api/wizard/comfygen/preflight").json()
+
+    assert body["ready"] is True
+    assert body["attach_ready"] is True
+
+
+@pytest.mark.parametrize("r2_validation", [None, "invalid"])
+def test_preflight_not_attach_ready_when_r2_not_validated(client, r2_validation):
+    _r2_only_configured()
+    if r2_validation == "invalid":
+        _stamp_validation("r2", ok=False, validated_at=_iso(0), error="HTTP 403")
+
+    body = client.get("/api/wizard/comfygen/preflight").json()
+
+    assert body["ready"] is False
+    assert body["attach_ready"] is False
+    assert body["services"]["r2"]["status"] == ("invalid" if r2_validation else "unvalidated")
+
+
+def test_preflight_not_attach_ready_with_only_runpod_validated(client):
+    settings_store.set_credential("runpod_api_key", "rpa_valid")
+    _stamp_validation("runpod", ok=True, validated_at=_iso(0))
+
+    body = client.get("/api/wizard/comfygen/preflight").json()
+
+    assert body["ready"] is False
+    assert body["attach_ready"] is False
+    assert body["services"]["r2"]["status"] == "credentials_missing"
+
+
+def test_preflight_not_attach_ready_when_nothing_configured(client):
+    body = client.get("/api/wizard/comfygen/preflight").json()
+
+    assert body["ready"] is False
+    assert body["attach_ready"] is False
+
+
 # === deploy tiers ============================================================
 
 def _deploy_payload(

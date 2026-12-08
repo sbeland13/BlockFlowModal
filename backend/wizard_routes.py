@@ -104,6 +104,10 @@ DEFAULT_MAX_WORKERS = 3
 
 REQUIRED_VALIDATOR_SERVICES: tuple[str, ...] = ("runpod", "r2")
 OPTIONAL_VALIDATOR_SERVICES: tuple[str, ...] = ("civitai",)
+# Attaching an existing app/endpoint needs only storage: a ComfyGen Modal app
+# is checked through the comfy-gen CLI, not RunPod. Provisioning still needs
+# every REQUIRED_VALIDATOR_SERVICES entry.
+ATTACH_VALIDATOR_SERVICES: tuple[str, ...] = ("r2",)
 
 # sgs-ui-5nn Step 8: when the registry is unreachable and we can't pick a
 # quickstart preset from it, fall back to this hardcoded id. Must exist as a
@@ -454,6 +458,9 @@ def preflight() -> JSONResponse:
     credentials_missing). `ready=True` requires all REQUIRED services to be
     `valid`. Optional services (CivitAI) never gate `ready` but are surfaced
     for the wizard UI to render the yellow recommended banner.
+
+    `attach_ready=True` requires only ATTACH_VALIDATOR_SERVICES to be `valid`,
+    so Modal-only setups (no RunPod key) can attach an existing ComfyGen app.
     """
     _, missing = _required_creds_present()
 
@@ -472,9 +479,13 @@ def preflight() -> JSONResponse:
     ready = all(
         services[svc]["status"] == "valid" for svc in REQUIRED_VALIDATOR_SERVICES
     )
+    attach_ready = all(
+        services[svc]["status"] == "valid" for svc in ATTACH_VALIDATOR_SERVICES
+    )
 
     return JSONResponse({
         "ready": ready,
+        "attach_ready": attach_ready,
         "missing": missing,
         "services": services,
     })

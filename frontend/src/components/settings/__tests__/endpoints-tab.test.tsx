@@ -159,6 +159,68 @@ describe('EndpointsTab — rendering', () => {
     expect(await screen.findByRole('heading', { name: /Set up ComfyGen endpoint/i })).toBeInTheDocument()
   })
 
+  test('configured Modal app: Recreate is enabled when preflight is attach-ready without RunPod', async () => {
+    vi.mocked(client.listEndpoints).mockResolvedValue([
+      {
+        type: 'comfygen',
+        endpoint_id: 'comfy-gen',
+        volume_id: 'comfy-gen-comfyui',
+        template_id: null,
+        template_name: null,
+        gpu_tier: null,
+        volume_size_gb: null,
+        max_workers: null,
+        provisioned_at: null,
+      },
+    ])
+    vi.mocked(client.wizardPreflight).mockResolvedValueOnce({
+      ready: false,
+      attach_ready: true,
+      missing: ['runpod_api_key'],
+      services: {
+        runpod: { status: 'credentials_missing', validated_at: null, error: null, required: true },
+        r2: { status: 'valid', validated_at: '2026-12-08T00:00:00Z', error: null, required: true },
+      },
+    })
+    render(<EndpointsTab />)
+
+    await screen.findByText('comfy-gen')
+    const recreateButtons = screen.getAllByRole('button', { name: /Recreate/i })
+    await waitFor(() => expect(recreateButtons[0]).not.toBeDisabled()) // comfygen
+    expect(recreateButtons[0]).toHaveAttribute('title', 'Tear down + re-launch setup wizard')
+  })
+
+  test('configured endpoint: Recreate stays disabled when preflight is neither ready nor attach-ready', async () => {
+    vi.mocked(client.listEndpoints).mockResolvedValue([
+      {
+        type: 'comfygen',
+        endpoint_id: 'comfy-gen',
+        volume_id: null,
+        template_id: null,
+        template_name: null,
+        gpu_tier: null,
+        volume_size_gb: null,
+        max_workers: null,
+        provisioned_at: null,
+      },
+    ])
+    vi.mocked(client.wizardPreflight).mockResolvedValueOnce({
+      ready: false,
+      attach_ready: false,
+      missing: ['runpod_api_key', 'r2_bucket'],
+      services: {
+        runpod: { status: 'credentials_missing', validated_at: null, error: null, required: true },
+        r2: { status: 'credentials_missing', validated_at: null, error: null, required: true },
+      },
+    })
+    render(<EndpointsTab />)
+
+    await screen.findByText('comfy-gen')
+    const recreateButtons = screen.getAllByRole('button', { name: /Recreate/i })
+    await waitFor(() => expect(recreateButtons[0]).toHaveAttribute('title', 'Validate credentials in Settings → Credentials first'))
+    expect(recreateButtons[0]).toBeDisabled()
+  })
+
   test('ComfyGen Set up remains available when preflight reports missing credentials', async () => {
     vi.mocked(client.listEndpoints).mockResolvedValue([])
     vi.mocked(client.wizardPreflight).mockResolvedValueOnce({

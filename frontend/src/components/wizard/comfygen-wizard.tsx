@@ -241,12 +241,18 @@ export function ComfyGenWizard({ onClose, onSuccess }: Props) {
                 <button
                   type="button"
                   onClick={() => { setMode('create'); setStep('tier') }}
-                  className="flex-1 p-4 rounded-lg border border-border hover:border-primary text-left"
+                  disabled={!preflight?.ready}
+                  className="flex-1 p-4 rounded-lg border border-border hover:border-primary text-left disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:border-border"
                 >
                   <div className="font-medium">Create new</div>
                   <div className="text-xs text-muted-foreground mt-1">
                     Provision a fresh RunPod endpoint + network volume
                   </div>
+                  {!preflight?.ready && (
+                    <div className="text-xs text-muted-foreground mt-1">
+                      Needs a validated RunPod API key
+                    </div>
+                  )}
                 </button>
                 <button
                   type="button"
@@ -255,7 +261,7 @@ export function ComfyGenWizard({ onClose, onSuccess }: Props) {
                 >
                   <div className="font-medium">Attach existing</div>
                   <div className="text-xs text-muted-foreground mt-1">
-                    Use an endpoint you already have on RunPod
+                    Use a ComfyGen Modal app or RunPod endpoint you already have
                   </div>
                 </button>
               </div>
@@ -416,6 +422,8 @@ function PreflightView({
   // Defensive: tests / older backends may return a preflight body without
   // `services`. Treat that as all services unvalidated.
   const services = preflight.services ?? {}
+  const attachOnly = !preflight.ready && preflight.attach_ready === true
+  const canContinue = preflight.ready || attachOnly
   const shouldShowCredentialFields = !preflight.ready && (
     preflight.missing.length > 0 ||
     REQUIRED_SERVICES.some(({ service }) => {
@@ -496,6 +504,13 @@ function PreflightView({
         onRevalidate={() => onRevalidate('civitai')}
       />
 
+      {attachOnly && (
+        <p className="text-xs text-muted-foreground rounded border border-border/60 bg-muted/20 p-3">
+          You can attach an existing ComfyGen Modal app without a RunPod API key.
+          Creating a new RunPod endpoint still needs one.
+        </p>
+      )}
+
       {preflight.missing.length > 0 && (
         <div className="text-xs text-muted-foreground bg-muted/30 rounded p-3 space-y-1">
           <div className="font-medium">Credentials missing in Settings:</div>
@@ -512,11 +527,13 @@ function PreflightView({
         <button
           type="button"
           onClick={onContinue}
-          disabled={!preflight.ready}
+          disabled={!canContinue}
           title={
             preflight.ready
               ? 'Begin endpoint setup'
-              : 'All required credentials must be validated first'
+              : attachOnly
+                ? 'Attach an existing ComfyGen Modal app'
+                : 'All required credentials must be validated first'
           }
           className="px-3 py-1.5 text-xs rounded bg-primary text-primary-foreground disabled:opacity-50 disabled:cursor-not-allowed"
         >
@@ -1144,20 +1161,21 @@ function AttachView({
   return (
     <div className="space-y-3">
       <p className="text-sm text-muted-foreground">
-        Paste an existing RunPod endpoint ID. The wizard will validate reachability via its /health endpoint.
+        Enter an existing ComfyGen Modal app name or RunPod endpoint ID. The wizard checks
+        that it is reachable before saving it.
       </p>
       <div className="rounded border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
-        <div className="font-medium text-amber-100">Only existing ComfyGen RunPod endpoints are accepted</div>
+        <div className="font-medium text-amber-100">Only existing ComfyGen Modal apps or RunPod endpoints are accepted</div>
         <p className="mt-1 text-muted-foreground">
           Other endpoint types will fail validation or fail when the ComfyGen block uses them.
         </p>
       </div>
 
       <div className="flex flex-col gap-1">
-        <label htmlFor="attach-ep" className="text-sm">Endpoint ID</label>
+        <label htmlFor="attach-ep" className="text-sm">Modal app name or RunPod endpoint ID</label>
         <input
           id="attach-ep"
-          aria-label="Endpoint ID"
+          aria-label="Modal app name or RunPod endpoint ID"
           value={endpointId}
           onChange={(e) => onEndpointIdChange(e.target.value)}
           className="rounded border border-border bg-background px-3 py-1.5 text-sm font-mono"
@@ -1165,16 +1183,16 @@ function AttachView({
       </div>
 
       <div className="flex flex-col gap-1">
-        <label htmlFor="attach-vol" className="text-sm">Volume ID (optional)</label>
+        <label htmlFor="attach-vol" className="text-sm">Modal volume name or RunPod volume ID (optional)</label>
         <input
           id="attach-vol"
-          aria-label="Volume ID"
+          aria-label="Modal volume name or RunPod volume ID"
           value={volumeId}
           onChange={(e) => onVolumeIdChange(e.target.value)}
           className="rounded border border-border bg-background px-3 py-1.5 text-sm font-mono"
         />
         <p className="text-xs text-muted-foreground">
-          If your endpoint has a network volume attached, paste its ID here.
+          If your app or endpoint uses a volume, enter its name or ID here.
         </p>
       </div>
 

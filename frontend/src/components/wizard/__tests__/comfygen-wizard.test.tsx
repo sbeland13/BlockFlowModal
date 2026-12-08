@@ -631,7 +631,7 @@ describe('Attach flow', () => {
 
     await user.click(await screen.findByRole('button', { name: /attach existing/i }))
 
-    expect(await screen.findByText(/only existing ComfyGen RunPod endpoints/i)).toBeInTheDocument()
+    expect(await screen.findByText(/only existing ComfyGen Modal apps or RunPod endpoints/i)).toBeInTheDocument()
     expect(screen.getByText(/other endpoint types will fail/i)).toBeInTheDocument()
   })
 
@@ -679,6 +679,97 @@ describe('Attach flow', () => {
     expect(await screen.findByText(/could not reach/i)).toBeInTheDocument()
     // Still on the attach step
     expect(screen.getByLabelText(/endpoint id/i)).toBeInTheDocument()
+  })
+})
+
+// === Modal-only attach (no RunPod key) ======================================
+
+const MODAL_ONLY_PREFLIGHT = {
+  ready: false,
+  attach_ready: true,
+  missing: ['runpod_api_key'],
+  services: {
+    runpod: { status: 'credentials_missing' as const, validated_at: null, error: null, required: true },
+    r2: { status: 'valid' as const, validated_at: '2026-12-08T00:00:00Z', error: null, required: true },
+  },
+}
+
+describe('Modal-only attach (no RunPod key)', () => {
+  beforeEach(() => {
+    vi.mocked(client.wizardPreflight).mockResolvedValue(MODAL_ONLY_PREFLIGHT)
+  })
+
+  test('Continue is enabled and explains attach-only setup when only R2 is validated', async () => {
+    render(<ComfyGenWizard onClose={() => {}} />)
+
+    const continueBtn = await screen.findByRole('button', { name: 'Continue' })
+    expect(continueBtn).toBeEnabled()
+    expect(screen.getByText(/attach an existing ComfyGen Modal app without a RunPod API key/i)).toBeInTheDocument()
+    // Attach-only readiness does not skip the preflight review on its own.
+    expect(screen.queryByRole('button', { name: /attach existing/i })).not.toBeInTheDocument()
+  })
+
+  test('Create new is disabled while Attach existing attaches the Modal app and volume', async () => {
+    vi.mocked(client.wizardAttach).mockResolvedValue({
+      type: 'comfygen', endpoint_id: 'comfy-gen', volume_id: 'comfy-gen-comfyui',
+      template_id: null, template_name: null, gpu_tier: null,
+      volume_size_gb: null, max_workers: null, provisioned_at: null,
+    })
+    const onSuccess = vi.fn()
+    const user = userEvent.setup()
+    render(<ComfyGenWizard onClose={() => {}} onSuccess={onSuccess} />)
+
+    await user.click(await screen.findByRole('button', { name: 'Continue' }))
+
+    const createBtn = screen.getByRole('button', { name: /create new/i })
+    expect(createBtn).toBeDisabled()
+    expect(within(createBtn).getByText(/needs a validated RunPod API key/i)).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /attach existing/i }))
+    await user.type(await screen.findByLabelText(/modal app name or runpod endpoint id/i), 'comfy-gen')
+    await user.type(screen.getByLabelText(/modal volume name or runpod volume id/i), 'comfy-gen-comfyui')
+    await user.click(screen.getByRole('button', { name: /^attach$/i }))
+
+    await waitFor(() => {
+      expect(client.wizardAttach).toHaveBeenCalledWith('comfy-gen', 'comfy-gen-comfyui')
+    })
+    expect(onSuccess).toHaveBeenCalledWith(expect.objectContaining({ endpoint_id: 'comfy-gen' }))
+    expect(await screen.findByText(/ComfyGen endpoint configured/i)).toBeInTheDocument()
+  })
+
+  test('Create new stays enabled when RunPod is validated too', async () => {
+    vi.mocked(client.wizardPreflight).mockResolvedValue({ ...MODAL_ONLY_PREFLIGHT, ready: true, missing: [] })
+    render(<ComfyGenWizard onClose={() => {}} />)
+
+    expect(await screen.findByRole('button', { name: /create new/i })).toBeEnabled()
+    expect(screen.queryByText(/needs a validated RunPod API key/i)).not.toBeInTheDocument()
+  })
+
+  test('backends without attach_ready keep Continue disabled until fully ready', async () => {
+    vi.mocked(client.wizardPreflight).mockResolvedValue({
+      ready: false,
+      missing: MODAL_ONLY_PREFLIGHT.missing,
+      services: MODAL_ONLY_PREFLIGHT.services,
+    })
+    render(<ComfyGenWizard onClose={() => {}} />)
+
+    expect(await screen.findByRole('button', { name: 'Continue' })).toBeDisabled()
+    expect(screen.queryByText(/without a RunPod API key/i)).not.toBeInTheDocument()
+  })
+
+  test('R2 not validated keeps Continue disabled even with attach_ready false', async () => {
+    vi.mocked(client.wizardPreflight).mockResolvedValue({
+      ...MODAL_ONLY_PREFLIGHT,
+      attach_ready: false,
+      missing: ['runpod_api_key', 'r2_bucket'],
+      services: {
+        ...MODAL_ONLY_PREFLIGHT.services,
+        r2: { status: 'credentials_missing' as const, validated_at: null, error: null, required: true },
+      },
+    })
+    render(<ComfyGenWizard onClose={() => {}} />)
+
+    expect(await screen.findByRole('button', { name: 'Continue' })).toBeDisabled()
   })
 })
 

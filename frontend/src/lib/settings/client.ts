@@ -238,7 +238,14 @@ export type WizardServiceState = {
 }
 
 export type WizardPreflight = {
+  /** Every required service is validated: can provision a RunPod endpoint. */
   ready: boolean
+  /**
+   * Storage is validated: can attach an existing ComfyGen Modal app or
+   * RunPod endpoint, even without a RunPod key. Optional so older backends
+   * that omit it keep the old `ready`-only gating.
+   */
+  attach_ready?: boolean
   missing: string[]
   // sgs-ui-5nn: per-service validation state. UI uses this to render
   // green/red rows + the yellow CivitAI banner. Optional so older backends
@@ -295,6 +302,7 @@ export async function wizardPreflight(): Promise<WizardPreflight> {
   // omit `services`. Surface an empty map so callers can iterate safely.
   return {
     ready: !!body.ready,
+    attach_ready: !!body.attach_ready,
     missing: body.missing ?? [],
     services: body.services ?? {},
   }
