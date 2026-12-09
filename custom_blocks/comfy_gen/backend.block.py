@@ -323,6 +323,218 @@ def download_status() -> JSONResponse:
     })
 
 
+# ---- Workflow prepare (install nodes/models on the volume, convert UI) ----
+#
+# `comfy-gen prepare` (ComfyGenModal) starts ComfyUI on the Modal app's
+# small-GPU prepare function, installs the workflow's missing custom nodes and
+# models onto the Modal Volume, converts UI-format workflows to API format, and
+# returns the API workflow. Nothing is generated.
+
+_PREPARE_TIMEOUT_SEC = 3600
+_PREPARE_RESULT_FIELDS = (
+    "workflow", "source_format", "converted", "installed_nodes",
+    "missing_node_types", "downloaded_models", "missing_models",
+)
+_PREPARE_PROGRESS_RE = re.compile(r"^\[\d+s\]\s*")
+_prepare_jobs: dict[str, dict[str, Any]] = {}
+_prepare_lock = threading.Lock()
+
+
+def _workflow_kind(workflow: Any) -> str:
+    if isinstance(workflow, dict) and isinstance(workflow.get("nodes"), list):
+        return "ui"
+    if isinstance(workflow, dict) and any(
+        isinstance(node, dict) and "class_type" in node for node in workflow.values()
+    ):
+        return "api"
+    return "unknown"
+
+
+def _public_prepare(job: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in job.items() if not k.startswith("_")}
+
+
+def _set_prepare(prepare_id: str, **fields: Any) -> None:
+    """Update a prepare job unless it was cancelled (cancel is final)."""
+    with _prepare_lock:
+        job = _prepare_jobs.get(prepare_id)
+        if job is None or job.get("state") == "cancelled":
+            return
+        job.update(fields)
+
+
+def _prepare_outcome(returncode: int, stdout: str, stderr: str) -> dict[str, Any]:
+    from backend.lora_routes import _loads_comfy_gen_stdout
+
+    if returncode == 2 and "invalid choice" in stderr and not stdout.strip():
+        return {"state": "error", "error": (
+            "This comfy-gen has no `prepare` command. Preparing workflows needs "
+            "ComfyGenModal; otherwise save the workflow from ComfyUI in API format."
+        )}
+    data: Any = None
+    if stdout.strip():
+        try:
+            data = _loads_comfy_gen_stdout(stdout)
+        except json.JSONDecodeError:
+            return {"state": "error", "error": "comfy-gen prepare returned invalid JSON"}
+    if isinstance(data, dict):
+        failed = (
+            data.get("ok") is False
+            or data.get("status") in ("error", "failed")
+        )
+        if failed:
+            message = data.get("error_message") or data.get("error") or "comfy-gen prepare failed"
+            return {"state": "error", "error": str(message)[:1000]}
+        if not isinstance(data.get("workflow"), dict):
+            return {"state": "error", "error": "comfy-gen prepare returned no workflow"}
+        result = {key: data.get(key) for key in _PREPARE_RESULT_FIELDS}
+        for key in ("installed_nodes", "missing_node_types", "downloaded_models", "missing_models"):
+            if not isinstance(result[key], list):
+                result[key] = []
+        result["converted"] = bool(result["converted"])
+        return {"state": "done", "message": "Workflow prepared", "result": result}
+    tail = stderr.strip().splitlines()[-1:] if stderr.strip() else []
+    return {"state": "error", "error": (tail[0] if tail else "comfy-gen prepare failed")[:1000]}
+
+
+def _run_prepare(prepare_id: str, cmd: list[str], endpoint_id: str, workflow_path: str) -> None:
+    proc: subprocess.Popen | None = None
+    stderr_lines: list[str] = []
+    try:
+        # stdout carries the whole converted workflow; a temp file avoids a
+        # full pipe blocking comfy-gen while stderr is being read.
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as out, \
+                comfy_gen_cli.settings_subprocess_env(endpoint_id=endpoint_id or None, require_runpod=False) as env:
+            proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.PIPE, text=True, env=env)
+            with _prepare_lock:
+                if prepare_id in _prepare_jobs:
+                    _prepare_jobs[prepare_id]["_proc"] = proc
+            assert proc.stderr is not None
+            for raw in proc.stderr:
+                line = raw.strip()
+                if not line:
+                    continue
+                stderr_lines = (stderr_lines + [line])[-20:]
+                match = re.search(r"Job submitted:\s*(\S+)", line)
+                if match:
+                    _set_prepare(prepare_id, remote_job_id=match.group(1),
+                                 message="Waiting for a Modal worker...")
+                else:
+                    _set_prepare(prepare_id, message=_PREPARE_PROGRESS_RE.sub("", line)[:300])
+            proc.wait(timeout=_PREPARE_TIMEOUT_SEC + 120)
+            out.seek(0)
+            stdout = out.read()
+        _set_prepare(prepare_id, **_prepare_outcome(proc.returncode, stdout, "\n".join(stderr_lines)))
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            proc.kill()
+        _set_prepare(prepare_id, state="error", error="comfy-gen prepare timed out")
+    except Exception as exc:
+        _set_prepare(prepare_id, state="error", error=str(exc)[:1000])
+    finally:
+        with _prepare_lock:
+            if prepare_id in _prepare_jobs:
+                _prepare_jobs[prepare_id].pop("_proc", None)
+        try:
+            os.unlink(workflow_path)
+        except OSError:
+            pass
+
+
+@router.post("/prepare-workflow")
+def prepare_workflow(payload: dict[str, Any] = {}) -> JSONResponse:
+    """Start installing a workflow's nodes and models on the Modal volume."""
+    workflow = payload.get("workflow")
+    kind = _workflow_kind(workflow)
+    if kind == "unknown":
+        return JSONResponse(
+            {"ok": False, "error": "workflow must be a ComfyUI API or UI format workflow"},
+            status_code=400,
+        )
+    try:
+        comfy_gen = comfy_gen_cli.resolve_comfy_gen()
+    except comfy_gen_cli.ComfyGenNotFound as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    endpoint_id = str(payload.get("endpoint_id") or "").strip()
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tmp:
+        json.dump(workflow, tmp, ensure_ascii=False)
+    cmd = comfy_gen.command("prepare", tmp.name, "--timeout", str(_PREPARE_TIMEOUT_SEC))
+    if endpoint_id:
+        cmd.extend(["--endpoint-id", endpoint_id])
+
+    prepare_id = uuid.uuid4().hex
+    job = {
+        "prepare_id": prepare_id,
+        "state": "running",
+        "message": "Starting a Modal worker...",
+        "source_format": kind,
+        "remote_job_id": None,
+        "error": None,
+        "result": None,
+        "endpoint_id": endpoint_id,
+    }
+    with _prepare_lock:
+        _prepare_jobs[prepare_id] = job
+    print(f"[comfy-gen] Prepare command: {' '.join(cmd)}", flush=True)
+    threading.Thread(target=_run_prepare, args=(prepare_id, cmd, endpoint_id, tmp.name), daemon=True).start()
+    with _prepare_lock:
+        return JSONResponse({"ok": True, **_public_prepare(_prepare_jobs[prepare_id])})
+
+
+@router.get("/prepare-status/{prepare_id}")
+def prepare_status(prepare_id: str) -> JSONResponse:
+    with _prepare_lock:
+        job = _prepare_jobs.get(prepare_id)
+        if job is None:
+            return JSONResponse({"ok": False, "error": "prepare job not found"}, status_code=404)
+        return JSONResponse({"ok": True, **_public_prepare(job)})
+
+
+@router.post("/prepare-cancel/{prepare_id}")
+def prepare_cancel(prepare_id: str) -> JSONResponse:
+    """Stop a prepare: kill comfy-gen and cancel the Modal call (stops GPU billing)."""
+    with _prepare_lock:
+        job = _prepare_jobs.get(prepare_id)
+        if job is None:
+            return JSONResponse({"ok": False, "error": "prepare job not found"}, status_code=404)
+        proc: subprocess.Popen | None = job.pop("_proc", None)
+        remote_job_id = job.get("remote_job_id") or ""
+        endpoint_id = job.get("endpoint_id") or ""
+        if job.get("state") == "running":
+            job.update(state="cancelled", message="Cancelled")
+
+    if proc is not None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    remote_cancel_error = ""
+    if remote_job_id:
+        try:
+            comfy_gen = comfy_gen_cli.resolve_comfy_gen()
+            cmd = comfy_gen.command("cancel", remote_job_id)
+            if endpoint_id:
+                cmd.extend(["--endpoint-id", endpoint_id])
+            with comfy_gen_cli.settings_subprocess_env(endpoint_id=endpoint_id or None, require_runpod=False) as env:
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
+            if result.returncode != 0:
+                remote_cancel_error = (result.stderr or result.stdout or "").strip()[:500]
+        except Exception as exc:
+            remote_cancel_error = str(exc)[:500]
+
+    with _prepare_lock:
+        body = {"ok": True, **_public_prepare(_prepare_jobs[prepare_id])}
+    if remote_cancel_error:
+        body["remote_cancel_error"] = remote_cancel_error
+    return JSONResponse(body)
+
+
 @router.get("/health")
 def health_check() -> JSONResponse:
     """Check if comfy-gen CLI is installed and reachable."""
