@@ -32,7 +32,8 @@ const CATEGORY_ORDER: Array<{ key: BlockPickerCategory; label: string }> = [
   { key: 'misc', label: 'Misc' },
 ]
 
-const CATEGORY_BY_TYPE: Record<string, BlockPickerCategory> = {
+// A block may belong to more than one category; it is then listed in each.
+const CATEGORY_BY_TYPE: Record<string, BlockPickerCategory | BlockPickerCategory[]> = {
   uploadImageToTmpfiles: 'image',
   imageViewer: 'image',
   imageInspector: 'image',
@@ -40,7 +41,8 @@ const CATEGORY_BY_TYPE: Record<string, BlockPickerCategory> = {
   gptImagePiapi: 'image',
   nanoBanana2: 'image',
   datasetCreate: 'image',
-  comfyGen: 'image',
+  // Runs both image and video ComfyUI workflows.
+  comfyGen: ['image', 'video'],
 
   videoLoader: 'video',
   seedance: 'video',
@@ -73,8 +75,10 @@ function getFallbackCategory(def: NodeTypeDef): BlockPickerCategory {
   return 'misc'
 }
 
-export function getBlockPickerCategory(def: NodeTypeDef): BlockPickerCategory {
-  return CATEGORY_BY_TYPE[def.type] ?? getFallbackCategory(def)
+export function getBlockPickerCategories(def: NodeTypeDef): BlockPickerCategory[] {
+  const mapped = CATEGORY_BY_TYPE[def.type]
+  if (mapped === undefined) return [getFallbackCategory(def)]
+  return Array.isArray(mapped) ? mapped : [mapped]
 }
 
 export function getBlockPickerGroups(
@@ -98,7 +102,7 @@ export function getBlockPickerGroups(
   }
 
   for (const category of CATEGORY_ORDER) {
-    const items = regular.filter((item) => getBlockPickerCategory(item.def) === category.key)
+    const items = regular.filter((item) => getBlockPickerCategories(item.def).includes(category.key))
     if (items.length > 0) groups.push({ ...category, items })
   }
 
