@@ -75,6 +75,14 @@ import {
   mergeSettingsOverrides,
 } from '@/lib/workflow-settings'
 import { dropHidden, hiddenSetFrom } from '@/lib/hide-nodes'
+import {
+  cancelPrepare,
+  isUiWorkflow,
+  pollPrepare,
+  startPrepare,
+  summarizePrepare,
+  type PrepareStatus,
+} from '@/lib/comfy-gen-prepare'
 
 const ENDPOINT_KEY = 'comfygen_endpoint_id'
 const RUN_ENDPOINT = '/api/blocks/comfy_gen/run'
@@ -674,6 +682,13 @@ function ComfyGenBlock({
   const [downloadRunning, setDownloadRunning] = useState(false)
   const [downloadStatus, setDownloadStatus] = useState('')
   const [downloadError, setDownloadError] = useState('')
+  // Prepare on Modal: a UI-format upload waits here until the Modal worker has
+  // installed its nodes/models onto the volume and returned the API workflow.
+  const [pendingUiWorkflow, setPendingUiWorkflow] = useState<{ json: string; name: string } | null>(null)
+  const [prepareStatus, setPrepareStatus] = useState<PrepareStatus | null>(null)
+  const [prepareSummary, setPrepareSummary] = useState('')
+  const prepareAbortRef = useRef<AbortController | null>(null)
+  useEffect(() => () => prepareAbortRef.current?.abort(), [])
 
   // Automation state
   const [automateEnabled, setAutomateEnabled] = useSessionState(`block_${blockId}_automate_enabled`, false)
@@ -1355,12 +1370,10 @@ function ComfyGenBlock({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const handleWorkflowFile = useCallback(async (file: File) => {
-    setWorkflowError('')
+  const applyLoadedWorkflow = useCallback(async (text: string, name: string) => {
     resetRuntimeFromBlock(blockId, { preserveOutputHint: true })
-    const text = await file.text()
     setWorkflowJson(text)
-    setWorkflowName(file.name)
+    setWorkflowName(name)
     // sgs-ui-fmy: a user-loaded JSON isn't tied to a preset — clear any
     // recommendations carried over from a prior preset apply so the
     // tooltip doesn't lie about the current workflow.
@@ -1376,6 +1389,63 @@ function ComfyGenBlock({
       setOutput(detectedType, makePendingOutput(detectedType))
     }
   }, [blockId, parseWorkflow, resetRuntimeFromBlock, setOutput, setWorkflowJson, setWorkflowName, setSelectedPresetId, setAppliedPresetUpdatedAt, setPresetRecommendations, setWorkflowSettings])
+
+  const handleWorkflowFile = useCallback(async (file: File) => {
+    setWorkflowError('')
+    const text = await file.text()
+    let parsed: unknown = null
+    try { parsed = JSON.parse(text) } catch { /* parseWorkflow reports invalid JSON */ }
+    prepareAbortRef.current?.abort()
+    setPrepareStatus(null)
+    setPrepareSummary('')
+    if (isUiWorkflow(parsed)) {
+      // The loaded workflow stays in place until this one is prepared.
+      setPendingUiWorkflow({ json: text, name: file.name })
+      return
+    }
+    setPendingUiWorkflow(null)
+    await applyLoadedWorkflow(text, file.name)
+  }, [applyLoadedWorkflow])
+
+  const runPrepare = useCallback(async (source: { json: string; name: string; pending: boolean }) => {
+    prepareAbortRef.current?.abort()
+    const ctrl = new AbortController()
+    prepareAbortRef.current = ctrl
+    setPrepareSummary('')
+    setWorkflowError('')
+    try {
+      const started = await startPrepare(JSON.parse(source.json), endpointId, ctrl.signal)
+      setPrepareStatus(started)
+      const final = await pollPrepare(started.prepare_id, { signal: ctrl.signal, onUpdate: setPrepareStatus })
+      if (final.state !== 'done' || !final.result) return
+      const result = final.result
+      if (source.pending) {
+        setPendingUiWorkflow(null)
+        await applyLoadedWorkflow(JSON.stringify(result.workflow, null, 2), source.name)
+      }
+      setPrepareSummary(summarizePrepare(result))
+      setMissingModels(result.missing_models.length > 0
+        ? result.missing_models.map((m) => ({ ...m, class_type: m.class_type ?? '' }))
+        : null)
+    } catch (err) {
+      if (ctrl.signal.aborted) return
+      setPrepareStatus({
+        prepare_id: '', state: 'error', message: '', source_format: source.pending ? 'ui' : 'api',
+        remote_job_id: null, error: err instanceof Error ? err.message : String(err), result: null,
+      })
+    }
+  }, [endpointId, applyLoadedWorkflow])
+
+  const handleCancelPrepare = useCallback(async () => {
+    const prepareId = prepareStatus?.prepare_id
+    prepareAbortRef.current?.abort()
+    if (!prepareId) { setPrepareStatus(null); return }
+    try {
+      setPrepareStatus(await cancelPrepare(prepareId))
+    } catch (err) {
+      setPrepareStatus((cur) => cur && { ...cur, state: 'error', error: err instanceof Error ? err.message : String(err) })
+    }
+  }, [prepareStatus])
 
   // Refresh the installed-preset list on mount + whenever the user mounts
   // (cheap GET; the data is from local Settings).
@@ -2387,8 +2457,63 @@ function ComfyGenBlock({
             >
               From PNG
             </Button>
+            {workflowJson && !pendingUiWorkflow && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs"
+                disabled={prepareStatus?.state === 'running'}
+                title="Install this workflow's custom nodes and models onto your Modal volume now (starts a small GPU worker)"
+                onClick={() => void runPrepare({ json: workflowJson, name: workflowName, pending: false })}
+              >
+                Install nodes & models
+              </Button>
+            )}
           </div>
         )}
+        {pendingUiWorkflow && prepareStatus?.state !== 'running' && (
+          <div className="space-y-2 rounded-md border border-border/60 bg-muted/20 px-3 py-2">
+            <p className="text-2xs text-muted-foreground">
+              <span className="font-medium text-foreground">{pendingUiWorkflow.name}</span> is a ComfyUI UI
+              workflow. Prepare it on Modal to install its custom nodes and models onto your volume and convert
+              it for BlockFlow. This starts a small GPU worker.
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 text-xs"
+              onClick={() => void runPrepare({ ...pendingUiWorkflow, pending: true })}
+            >
+              {prepareStatus?.state === 'error' ? 'Try again' : 'Prepare on Modal'}
+            </Button>
+          </div>
+        )}
+        {prepareStatus?.state === 'running' && (
+          <div className="flex items-center gap-2" role="status">
+            <RefreshCw className="size-3 shrink-0 animate-spin text-muted-foreground" />
+            <span className="truncate text-2xs text-muted-foreground">
+              {prepareStatus.message || 'Preparing on Modal...'}
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="ml-auto h-6 text-xs"
+              onClick={() => void handleCancelPrepare()}
+            >
+              Cancel
+            </Button>
+          </div>
+        )}
+        {prepareStatus?.state === 'error' && prepareStatus.error && (
+          <p className="text-2xs text-destructive">{prepareStatus.error}</p>
+        )}
+        {prepareStatus?.state === 'cancelled' && (
+          <p className="text-2xs text-muted-foreground">Preparation cancelled.</p>
+        )}
+        {prepareSummary && <p className="text-2xs text-success">{prepareSummary}</p>}
         {workflowError && (
           <p className="text-[10px] text-red-400">{workflowError}</p>
         )}

@@ -1,0 +1,137 @@
+// Client for the ComfyGen block's "prepare on Modal" routes. Preparing runs
+// `comfy-gen prepare` (ComfyGenModal): a small-GPU Modal worker installs a
+// workflow's custom nodes and models onto the volume and converts UI-format
+// workflows to API format, without generating anything.
+
+const PREPARE_ENDPOINT = '/api/blocks/comfy_gen/prepare-workflow'
+const PREPARE_STATUS_ENDPOINT = '/api/blocks/comfy_gen/prepare-status'
+const PREPARE_CANCEL_ENDPOINT = '/api/blocks/comfy_gen/prepare-cancel'
+const DEFAULT_POLL_MS = 2000
+
+export type PrepareMissingModel = {
+  filename: string
+  class_type?: string
+  download_url?: string
+  save_path?: string
+  node_id?: string
+  input_field?: string
+}
+
+export type PrepareResult = {
+  workflow: Record<string, unknown>
+  source_format: 'ui' | 'api'
+  converted: boolean
+  installed_nodes: string[]
+  missing_node_types: string[]
+  downloaded_models: string[]
+  missing_models: PrepareMissingModel[]
+}
+
+export type PrepareState = 'running' | 'done' | 'error' | 'cancelled'
+
+export type PrepareStatus = {
+  prepare_id: string
+  state: PrepareState
+  message: string
+  source_format: 'ui' | 'api'
+  remote_job_id: string | null
+  error: string | null
+  result: PrepareResult | null
+}
+
+/** ComfyUI's normal save format: a `nodes` array (API format is keyed by node id). */
+export function isUiWorkflow(value: unknown): boolean {
+  return (
+    typeof value === 'object'
+    && value !== null
+    && !Array.isArray(value)
+    && Array.isArray((value as { nodes?: unknown }).nodes)
+  )
+}
+
+async function readStatus(res: Response): Promise<PrepareStatus> {
+  let body: (PrepareStatus & { ok?: boolean; error?: string | null }) | null = null
+  try {
+    body = await res.json()
+  } catch {
+    body = null
+  }
+  if (!res.ok || !body || body.ok === false) {
+    throw new Error(body?.error || `HTTP ${res.status}`)
+  }
+  return body
+}
+
+export async function startPrepare(workflow: unknown, endpointId: string, signal?: AbortSignal): Promise<PrepareStatus> {
+  const res = await fetch(PREPARE_ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workflow, endpoint_id: endpointId }),
+    signal,
+  })
+  return readStatus(res)
+}
+
+export async function getPrepareStatus(prepareId: string, signal?: AbortSignal): Promise<PrepareStatus> {
+  const res = await fetch(`${PREPARE_STATUS_ENDPOINT}/${encodeURIComponent(prepareId)}`, { signal })
+  return readStatus(res)
+}
+
+export async function cancelPrepare(prepareId: string): Promise<PrepareStatus> {
+  const res = await fetch(`${PREPARE_CANCEL_ENDPOINT}/${encodeURIComponent(prepareId)}`, { method: 'POST' })
+  return readStatus(res)
+}
+
+function abortError(): DOMException {
+  return new DOMException('Prepare polling aborted', 'AbortError')
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError())
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(abortError())
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/** Poll until the prepare leaves `running`; rejects with an AbortError when aborted. */
+export async function pollPrepare(
+  prepareId: string,
+  opts: { intervalMs?: number; signal?: AbortSignal; onUpdate?: (status: PrepareStatus) => void } = {},
+): Promise<PrepareStatus> {
+  const intervalMs = opts.intervalMs ?? DEFAULT_POLL_MS
+  for (;;) {
+    if (opts.signal?.aborted) throw abortError()
+    const status = await getPrepareStatus(prepareId, opts.signal)
+    opts.onUpdate?.(status)
+    if (status.state !== 'running') return status
+    await sleep(intervalMs, opts.signal)
+  }
+}
+
+function plural(count: number, word: string): string {
+  return `${count} ${word}${count === 1 ? '' : 's'}`
+}
+
+export function summarizePrepare(result: PrepareResult): string {
+  const done: string[] = []
+  if (result.installed_nodes.length > 0) done.push(`installed ${plural(result.installed_nodes.length, 'custom node pack')}`)
+  if (result.downloaded_models.length > 0) done.push(`downloaded ${plural(result.downloaded_models.length, 'model')}`)
+  let text = done.length > 0
+    ? `Prepared on Modal: ${done.join(' and ')} onto the volume.`
+    : 'Prepared on Modal: its custom nodes and models were already on the volume.'
+  if (result.missing_node_types.length > 0) {
+    text += ` Still missing node types: ${result.missing_node_types.join(', ')}.`
+  }
+  return text
+}
