@@ -70,4 +70,29 @@ describe('getBlockPickerGroups', () => {
 
     expect(groups.map((group) => group.label)).toEqual(['Video', 'Prompts'])
   })
+
+  it('lists ComfyGen under both Image and Video because it runs image and video workflows', () => {
+    const groups = getBlockPickerGroups([
+      block('comfyGen', 'ComfyUI Gen'),
+      block('imageViewer', 'Image Viewer'),
+      block('videoViewer', 'Video Viewer'),
+    ])
+
+    expect(groups.map((group) => [group.label, group.items.map((item) => item.def.type)])).toEqual([
+      ['Image', ['comfyGen', 'imageViewer']],
+      ['Video', ['comfyGen', 'videoViewer']],
+    ])
+  })
+
+  it('shows ComfyGen once, in Suggested, when it is a suggestion', () => {
+    const groups = getBlockPickerGroups(
+      [block('comfyGen', 'ComfyUI Gen'), block('videoViewer', 'Video Viewer')],
+      { kind: 'upstream', upstreamType: 'promptWriter' },
+    )
+
+    const placements = groups.flatMap((group) =>
+      group.items.filter((item) => item.def.type === 'comfyGen').map(() => group.key),
+    )
+    expect(placements).toEqual(['suggested'])
+  })
 })

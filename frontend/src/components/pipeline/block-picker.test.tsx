@@ -153,4 +153,29 @@ describe('BlockPicker', () => {
     // Both items belong to 'image' category; expect the Image group header.
     expect(screen.getByTestId('block-picker-group-image')).toBeTruthy()
   })
+
+  it('lists ComfyGen under Image and Video, and its Video row selects ComfyGen', () => {
+    const onSelect = vi.fn()
+    render(
+      <BlockPicker
+        open
+        onOpenChange={() => {}}
+        validTypes={[def('comfyGen', 'ComfyUI Gen'), def('videoViewer', 'Video Viewer')]}
+        onSelect={onSelect}
+      />,
+    )
+    expect(screen.getByTestId('block-picker-group-image')).toBeTruthy()
+    expect(screen.getByTestId('block-picker-group-video')).toBeTruthy()
+    expect(screen.getAllByTestId('block-picker-item-comfyGen')).toHaveLength(2)
+
+    // Rows: Image › ComfyUI Gen, Video › ComfyUI Gen, Video › Video Viewer.
+    const input = screen.getByLabelText('Search blocks')
+    act(() => {
+      fireEvent.keyDown(input, { key: 'ArrowDown' })
+    })
+    act(() => {
+      fireEvent.keyDown(input, { key: 'Enter' })
+    })
+    expect(onSelect).toHaveBeenCalledWith('comfyGen')
+  })
 })
