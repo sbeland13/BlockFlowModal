@@ -723,6 +723,64 @@ function ComfyGenBlock({
   // block.sources['prompt']: each segment routes independently.
   const [textFieldSource, setTextFieldSource] = useSessionState<Record<string, string>>(`block_${blockId}_text_field_source`, {})
 
+  // Prompt binding for upstream text override
+  // Filter to only show blocks that output a port named "prompt" (not generic text like URLs)
+  const { get: getBinding } = useBlockBindings(blockId, 'comfyGen', inputs)
+  const promptBinding = getBinding('prompt')
+  const promptSourceOptions = useMemo(() => {
+    const opts = promptBinding?.sourceOptions ?? []
+    return opts.filter((o) => {
+      if (o.value === MANUAL_SOURCE) return true
+      // Check if this producer block has an output port named "prompt"
+      const block = findBlockById(pipeline.blocks, o.value)
+      if (!block) return false
+      const def = getBlockDef(block.type)
+      return def?.outputs.some((p) => p.name === 'prompt') ?? false
+    })
+  }, [promptBinding?.sourceOptions, pipeline.blocks])
+  const hasUpstreamPrompt = promptSourceOptions.some((o) => o.value !== MANUAL_SOURCE)
+  // sgs-ui-ee0/o02o: each upstream-bound segment field selects its writer
+  // independently via textFieldSource (keyed per field), so two segments can
+  // pull from two different writers. The dropdown exposes each writer (its
+  // blockId) as a distinct option.
+  const upstreamPromptOptions = useMemo(
+    () => promptSourceOptions.filter((o) => o.value !== MANUAL_SOURCE),
+    [promptSourceOptions],
+  )
+
+  // Each segment can pull from a different writer, but the resolved inputs.prompt
+  // drops which writer produced which text. getUpstreamProducerValues tags the
+  // values by blockId so a per-field source can resolve its own writer's text.
+  const promptTextByBlockId = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const p of getUpstreamProducerValues(blockId, PORT_TEXT)) {
+      if (!upstreamPromptOptions.some((o) => o.value === p.blockId)) continue
+      const text = typeof p.value === 'string' ? p.value
+        : Array.isArray(p.value) ? (p.value as string[]).filter((v) => typeof v === 'string')[0] ?? ''
+        : ''
+      map.set(p.blockId, text.trim())
+    }
+    return map
+  }, [getUpstreamProducerValues, blockId, upstreamPromptOptions])
+
+  // Resolve a field's chosen writer: explicit per-field source if valid, else the
+  // closest writer (last producer) — same default as pipeline resolveInput.
+  const resolveFieldSourceValue = useCallback((key: string): string | undefined => {
+    const explicit = textFieldSource[key]
+    if (explicit && upstreamPromptOptions.some((o) => o.value === explicit)) return explicit
+    return upstreamPromptOptions[upstreamPromptOptions.length - 1]?.value
+  }, [textFieldSource, upstreamPromptOptions])
+
+  // A prompt routed to a writer only stays routed while an enabled writer is
+  // upstream. When the last one is removed or disabled the prompt goes back to
+  // manual editing; the stored choice is kept, so re-adding or re-enabling a
+  // writer routes it again. Read this, not textUpstreamFlags, everywhere a
+  // prompt's current source matters (display, summary, runs, automation).
+  const activeTextUpstreamFlags = useMemo<Record<string, boolean>>(
+    () => (upstreamPromptOptions.length > 0 ? textUpstreamFlags : {}),
+    [textUpstreamFlags, upstreamPromptOptions.length],
+  )
+
   const selectedPresetRootId = useMemo(
     () => selectedPresetId ? parsePresetSelection(selectedPresetId).presetId : '',
     [selectedPresetId],
@@ -741,8 +799,8 @@ function ComfyGenBlock({
 
   const automationAxes = useMemo(() => {
     if (!automateEnabled) return []
-    return computeAxesPure({ ksamplers, ksamplerOverrides, loraNodes, loraOverrides, autoNumeric, autoSelect, autoText, textOverrides, textValues, textUpstreamFlags, moePairs })
-  }, [automateEnabled, ksamplers, ksamplerOverrides, loraNodes, loraOverrides, autoNumeric, autoSelect, autoText, textOverrides, textValues, textUpstreamFlags, moePairs])
+    return computeAxesPure({ ksamplers, ksamplerOverrides, loraNodes, loraOverrides, autoNumeric, autoSelect, autoText, textOverrides, textValues, textUpstreamFlags: activeTextUpstreamFlags, moePairs })
+  }, [automateEnabled, ksamplers, ksamplerOverrides, loraNodes, loraOverrides, autoNumeric, autoSelect, autoText, textOverrides, textValues, activeTextUpstreamFlags, moePairs])
 
   const combinationCount = useMemo(() => {
     if (automationAxes.length === 0) return 1
@@ -941,54 +999,6 @@ function ComfyGenBlock({
     )
   }, [setHeaderActions, refreshCache, cacheRefreshing, cacheStatus, automateEnabled, combinationCount, setAutomateEnabled, batchRunning, batchDone, batchState, advancedMode, toggleAdvancedMode])
 
-  // Prompt binding for upstream text override
-  // Filter to only show blocks that output a port named "prompt" (not generic text like URLs)
-  const { get: getBinding } = useBlockBindings(blockId, 'comfyGen', inputs)
-  const promptBinding = getBinding('prompt')
-  const promptSourceOptions = useMemo(() => {
-    const opts = promptBinding?.sourceOptions ?? []
-    return opts.filter((o) => {
-      if (o.value === MANUAL_SOURCE) return true
-      // Check if this producer block has an output port named "prompt"
-      const block = findBlockById(pipeline.blocks, o.value)
-      if (!block) return false
-      const def = getBlockDef(block.type)
-      return def?.outputs.some((p) => p.name === 'prompt') ?? false
-    })
-  }, [promptBinding?.sourceOptions, pipeline.blocks])
-  const hasUpstreamPrompt = promptSourceOptions.some((o) => o.value !== MANUAL_SOURCE)
-  // sgs-ui-ee0/o02o: each upstream-bound segment field selects its writer
-  // independently via textFieldSource (keyed per field), so two segments can
-  // pull from two different writers. The dropdown exposes each writer (its
-  // blockId) as a distinct option.
-  const upstreamPromptOptions = useMemo(
-    () => promptSourceOptions.filter((o) => o.value !== MANUAL_SOURCE),
-    [promptSourceOptions],
-  )
-
-  // Each segment can pull from a different writer, but the resolved inputs.prompt
-  // drops which writer produced which text. getUpstreamProducerValues tags the
-  // values by blockId so a per-field source can resolve its own writer's text.
-  const promptTextByBlockId = useMemo(() => {
-    const map = new Map<string, string>()
-    for (const p of getUpstreamProducerValues(blockId, PORT_TEXT)) {
-      if (!upstreamPromptOptions.some((o) => o.value === p.blockId)) continue
-      const text = typeof p.value === 'string' ? p.value
-        : Array.isArray(p.value) ? (p.value as string[]).filter((v) => typeof v === 'string')[0] ?? ''
-        : ''
-      map.set(p.blockId, text.trim())
-    }
-    return map
-  }, [getUpstreamProducerValues, blockId, upstreamPromptOptions])
-
-  // Resolve a field's chosen writer: explicit per-field source if valid, else the
-  // closest writer (last producer) — same default as pipeline resolveInput.
-  const resolveFieldSourceValue = useCallback((key: string): string | undefined => {
-    const explicit = textFieldSource[key]
-    if (explicit && upstreamPromptOptions.some((o) => o.value === explicit)) return explicit
-    return upstreamPromptOptions[upstreamPromptOptions.length - 1]?.value
-  }, [textFieldSource, upstreamPromptOptions])
-
   // Find this block's index in the trunk
   const getMyIndex = useCallback((): number => {
     const location = findBlockInTree(pipeline.blocks, blockId)
@@ -1060,7 +1070,7 @@ function ComfyGenBlock({
   const inputsSummary = summarizeWorkflowInputs({
     textOverrides,
     textValues,
-    textUpstreamFlags,
+    textUpstreamFlags: activeTextUpstreamFlags,
     fieldSource: resolveFieldSourceValue,
     writers: upstreamPromptOptions,
     writerText: promptTextByBlockId,
@@ -1780,7 +1790,7 @@ function ComfyGenBlock({
     const upstreamPromptTextByField: Record<string, string> = {}
     for (const to of textOverrides) {
       const key = `${to.node_id}.${to.input_name}`
-      if (!textUpstreamFlags[key]) continue
+      if (!activeTextUpstreamFlags[key]) continue
       const src = resolveFieldSourceValue(key)
       const t = src ? textByBlockId.get(src) : undefined
       if (t) upstreamPromptTextByField[key] = t
@@ -1793,7 +1803,7 @@ function ComfyGenBlock({
       ksamplers, ksamplerOverrides, resolutionNodes, resolutionOverrides,
       frameCounts, frameOverrides, refVideo, refVideoOverrides,
       loraNodes, loraOverrides, powerLoraOverrides, autoSelect, autoNumeric,
-      textOverrides, textValues, textUpstreamFlags, upstreamPromptText, upstreamPromptTextByField,
+      textOverrides, textValues, textUpstreamFlags: activeTextUpstreamFlags, upstreamPromptText, upstreamPromptTextByField,
       moePairs, moeOverrides,
     })
     // sgs-ui-gb4: merge user-edited Workflow Settings knobs as additional
@@ -1805,7 +1815,7 @@ function ComfyGenBlock({
     // any key an earlier panel already set still wins (won't be clobbered).
     const mergedAll = mergeSettingsOverrides(merged, visibleComfygenOverrides, comfygenOverrideValues)
     return { fileInputs, overrides: mergedAll, bypassLoras, powerLoraEntries }
-  }, [nodeMappings, ksamplers, ksamplerOverrides, resolutionNodes, resolutionOverrides, frameCounts, frameOverrides, refVideo, refVideoOverrides, loraNodes, loraOverrides, powerLoraOverrides, autoSelect, autoNumeric, textOverrides, textValues, textUpstreamFlags, moePairs, moeOverrides, visibleWorkflowSettings, workflowSettingsOverrides, visibleComfygenOverrides, comfygenOverrideValues, getUpstreamProducerValues, blockId, upstreamPromptOptions, resolveFieldSourceValue])
+  }, [nodeMappings, ksamplers, ksamplerOverrides, resolutionNodes, resolutionOverrides, frameCounts, frameOverrides, refVideo, refVideoOverrides, loraNodes, loraOverrides, powerLoraOverrides, autoSelect, autoNumeric, textOverrides, textValues, activeTextUpstreamFlags, moePairs, moeOverrides, visibleWorkflowSettings, workflowSettingsOverrides, visibleComfygenOverrides, comfygenOverrideValues, getUpstreamProducerValues, blockId, upstreamPromptOptions, resolveFieldSourceValue])
 
   // Timers/listeners live inside registerExecute's closure and are cleared
   // on AbortSignal (see onAbort handlers below) — react-doctor's
@@ -1828,7 +1838,7 @@ function ComfyGenBlock({
 
       // --- BATCH PATH ---
       const axes = automateEnabled
-        ? computeAxesPure({ ksamplers, ksamplerOverrides, loraNodes, loraOverrides, autoNumeric, autoSelect, autoText, textOverrides, textValues, textUpstreamFlags, moePairs })
+        ? computeAxesPure({ ksamplers, ksamplerOverrides, loraNodes, loraOverrides, autoNumeric, autoSelect, autoText, textOverrides, textValues, textUpstreamFlags: activeTextUpstreamFlags, moePairs })
         : []
 
       // Auto-detect upstream prompt array → add as batch axis
@@ -1839,7 +1849,7 @@ function ComfyGenBlock({
       if (upstreamPrompts.length > 1) {
         // Find the text override key that's bound to upstream
         // Add a single prompt axis — all upstream-bound text fields will receive the same prompt per combo
-        const upstreamKeys = textOverrides.filter((to) => textUpstreamFlags[`${to.node_id}.${to.input_name}`])
+        const upstreamKeys = textOverrides.filter((to) => activeTextUpstreamFlags[`${to.node_id}.${to.input_name}`])
         if (upstreamKeys.length > 0) {
           // Use a synthetic key; the batch executor will fan out to all upstream text fields
           axes.push({ key: '__upstream_prompt__', values: upstreamPrompts, label: 'prompt' })
@@ -1924,7 +1934,7 @@ function ComfyGenBlock({
               const promptVal = merged.__upstream_prompt__
               delete merged.__upstream_prompt__
               for (const to of textOverrides) {
-                if (textUpstreamFlags[`${to.node_id}.${to.input_name}`]) {
+                if (activeTextUpstreamFlags[`${to.node_id}.${to.input_name}`]) {
                   merged[`${to.node_id}.${to.input_name}`] = promptVal
                 }
               }
@@ -3428,7 +3438,7 @@ function ComfyGenBlock({
       {Object.entries(textOverrideGroups).map(([groupLabel, items]) => {
         const renderTextField = (to: TextOverrideInfo, showLabel: boolean) => {
           const key = `${to.node_id}.${to.input_name}`
-          const usesUpstream = Boolean(textUpstreamFlags[key])
+          const usesUpstream = Boolean(activeTextUpstreamFlags[key])
           // Per-field source/label/text so two segments can pull from two writers.
           const fieldSourceValue = resolveFieldSourceValue(key)
           const fieldSourceLabel = upstreamPromptOptions.find((o) => o.value === fieldSourceValue)?.label

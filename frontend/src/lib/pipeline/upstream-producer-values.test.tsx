@@ -87,3 +87,55 @@ describe('getUpstreamProducerValues', () => {
     expect(last[0].blockLabel).toBe('Contract Text Source')
   })
 })
+
+// ComfyGen's prompt boxes stop following a Prompt Writer once it is no longer
+// an upstream producer. Disabling a writer must therefore take it out of
+// getUpstreamProducers, the list the prompt source options are built from.
+function DisableHarness({ onProducers }: { onProducers: (ids: string[], firstId: string | null) => void }) {
+  const api = usePipeline()
+  const idsRef = useRef<{ first: string; second: string; probe: string } | null>(null)
+  const disabledRef = useRef(false)
+
+  useEffect(() => {
+    if (idsRef.current) return
+    const first = api.addBlock('contract_text_source')
+    const second = api.addBlock('contract_text_source')
+    const probe = api.addBlock('contract_text_probe')
+    idsRef.current = { first, second, probe }
+  }, [api])
+
+  useEffect(() => {
+    const ids = idsRef.current
+    if (!ids || api.pipeline.blocks.length < 3) return
+    if (!disabledRef.current) {
+      disabledRef.current = true
+      api.toggleBlockDisabled(ids.first)
+      return
+    }
+    onProducers(api.getUpstreamProducers(ids.probe, PORT_TEXT).map((p) => p.blockId), ids.first)
+  }, [api, onProducers])
+
+  return null
+}
+
+describe('getUpstreamProducers with a disabled block', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    sessionStorage.clear()
+  })
+
+  it('leaves the disabled producer out', async () => {
+    const onProducers = vi.fn()
+    render(
+      <PipelineTabsProvider>
+        <PipelineProvider tabId="upv-disabled">
+          <DisableHarness onProducers={onProducers} />
+        </PipelineProvider>
+      </PipelineTabsProvider>,
+    )
+
+    await waitFor(() => expect(onProducers.mock.calls.at(-1)?.[0]).toHaveLength(1))
+    const [ids, disabledId] = onProducers.mock.calls.at(-1) as [string[], string]
+    expect(ids).not.toContain(disabledId)
+  })
+})
