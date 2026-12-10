@@ -215,6 +215,122 @@ describe('Uninstall AlertDialog', () => {
   })
 })
 
+// ─── Uninstall shows it is in progress ───────────────────────────────────────
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+type UninstallResult = { ok: boolean; preset_id?: string; deleted_count: number; errors: { path: string; error?: string }[] }
+
+async function confirmUninstallOf(user: ReturnType<typeof userEvent.setup>, rowButton: HTMLElement) {
+  await user.click(rowButton)
+  const dialog = await screen.findByRole('alertdialog')
+  await user.click(within(dialog).getByRole('button', { name: 'Uninstall' }))
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument())
+}
+
+describe('Uninstall in-progress feedback', () => {
+  beforeEach(() => {
+    mocks.listInstalledPresets.mockResolvedValue([
+      { preset_id: 'wan-animate', disk_size_gb: 40, workflows: [] },
+    ])
+    mocks.getPresetManifest.mockResolvedValue(singlePresetManifest())
+  })
+
+  test('shows Uninstalling… on the row and the detail panel until the delete finishes', async () => {
+    const pending = deferred<UninstallResult>()
+    mocks.uninstallPreset.mockReturnValue(pending.promise)
+    const user = userEvent.setup()
+    render(<PresetsPageBody />)
+
+    await confirmUninstallOf(user, await screen.findByRole('button', { name: 'Uninstall' }))
+
+    const rowButton = await screen.findByRole('button', { name: 'Uninstalling…' })
+    expect(rowButton).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Uninstalling preset…' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Uninstall' })).not.toBeInTheDocument()
+
+    // The delete lands: the preset is no longer installed.
+    mocks.listInstalledPresets.mockResolvedValue([])
+    pending.resolve({ ok: true, preset_id: 'wan-animate', deleted_count: 4, errors: [] })
+
+    expect(await screen.findByRole('button', { name: 'Install' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Uninstalling…' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Uninstalling preset…' })).not.toBeInTheDocument()
+  })
+
+  test('goes back to Uninstall and shows the error when the delete fails', async () => {
+    const pending = deferred<UninstallResult>()
+    mocks.uninstallPreset.mockReturnValue(pending.promise)
+    const user = userEvent.setup()
+    render(<PresetsPageBody />)
+
+    await confirmUninstallOf(user, await screen.findByRole('button', { name: 'Uninstall' }))
+    expect(await screen.findByRole('button', { name: 'Uninstalling…' })).toBeDisabled()
+
+    pending.reject(new Error('no ComfyGen endpoint configured'))
+
+    expect(await screen.findByText(/no ComfyGen endpoint configured/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Uninstall' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Uninstall preset' })).toBeEnabled()
+  })
+
+  test('goes back to Uninstall when only some files were deleted', async () => {
+    mocks.uninstallPreset.mockResolvedValue({
+      ok: false,
+      preset_id: 'wan-animate',
+      deleted_count: 1,
+      errors: [{ path: 'checkpoints/a.safetensors', error: 'busy' }],
+    })
+    const user = userEvent.setup()
+    render(<PresetsPageBody />)
+
+    await confirmUninstallOf(user, await screen.findByRole('button', { name: 'Uninstall' }))
+
+    expect(await screen.findByText(/Partial uninstall: 1 deleted, 1 failed/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Uninstall' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Uninstalling…' })).not.toBeInTheDocument()
+  })
+
+  test('tracks two uninstalls at once, each until its own delete finishes', async () => {
+    mocks.getPresetManifest.mockResolvedValue({
+      ...singlePresetManifest(),
+      presets: [
+        singlePresetManifest().presets[0],
+        { ...singlePresetManifest().presets[0], id: 'mop-pro', name: 'MoP Pro' },
+      ],
+    })
+    mocks.listInstalledPresets.mockResolvedValue([
+      { preset_id: 'wan-animate', disk_size_gb: 40, workflows: [] },
+      { preset_id: 'mop-pro', disk_size_gb: 31, workflows: [] },
+    ])
+    const first = deferred<UninstallResult>()
+    const second = deferred<UninstallResult>()
+    mocks.uninstallPreset.mockImplementation((id: string) => (id === 'wan-animate' ? first.promise : second.promise))
+    const user = userEvent.setup()
+    render(<PresetsPageBody />)
+
+    const [wanButton] = await screen.findAllByRole('button', { name: 'Uninstall' })
+    await confirmUninstallOf(user, wanButton)
+    await confirmUninstallOf(user, screen.getByRole('button', { name: 'Uninstall' }))
+    expect(await screen.findAllByRole('button', { name: 'Uninstalling…' })).toHaveLength(2)
+
+    // Wan Animate finishes first; MoP Pro is still being deleted.
+    mocks.listInstalledPresets.mockResolvedValue([
+      { preset_id: 'mop-pro', disk_size_gb: 31, workflows: [] },
+    ])
+    first.resolve({ ok: true, preset_id: 'wan-animate', deleted_count: 4, errors: [] })
+
+    expect(await screen.findByRole('button', { name: 'Install' })).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: 'Uninstalling…' })).toHaveLength(1)
+    expect(mocks.uninstallPreset.mock.calls.map((call) => call[0])).toEqual(['wan-animate', 'mop-pro'])
+  })
+})
+
 // ─── Progress bar reflects value ─────────────────────────────────────────────
 
 describe('InstallMilestones progress bar', () => {
