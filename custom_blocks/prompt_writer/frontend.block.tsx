@@ -32,6 +32,10 @@ const MODELS_ENDPOINT = '/api/blocks/prompt_writer/models'
 const GENERATE_ENDPOINT = '/api/blocks/prompt_writer/generate'
 const GENERATE_IDEAS_ENDPOINT = '/api/blocks/prompt_writer/generate-ideas'
 type WriterMode = 'video' | 'image'
+const WRITER_MODES: ReadonlyArray<{ value: WriterMode; label: string }> = [
+  { value: 'image', label: 'Image' },
+  { value: 'video', label: 'Video' },
+]
 
 const DEFAULT_MAX_VARIANTS = 8
 const DEFAULT_MAX_PARALLEL = 4
@@ -280,9 +284,12 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
     setLocalSettings(next)
   }
 
+  // s.image_system_prompt already falls back to the default when none was ever
+  // set, so an empty string here means the user cleared it: keep it empty
+  // rather than snapping the whole default back in mid-edit.
   const activeSystemPrompt = String(
     s.mode === 'image'
-      ? (s.image_system_prompt || DEFAULT_IMAGE_SYSTEM_PROMPT)
+      ? s.image_system_prompt
       : (s.video_system_prompt || s.system_prompt || ''),
   )
 
@@ -396,6 +403,26 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
       )}
 
       <div className="space-y-1.5">
+        <Label className="text-xs" id={`${prefix}mode_label`}>Prompt for</Label>
+        {/* Each mode keeps its own system prompt; switching swaps which one is used. */}
+        <div role="group" aria-labelledby={`${prefix}mode_label`} className="grid grid-cols-2 gap-1 rounded-md border border-border/60 p-0.5">
+          {WRITER_MODES.map((m) => (
+            <Button
+              key={m.value}
+              type="button"
+              size="sm"
+              variant={s.mode === m.value ? 'secondary' : 'ghost'}
+              aria-pressed={s.mode === m.value}
+              className="h-7 text-xs"
+              onClick={() => updateLocal({ mode: m.value })}
+            >
+              {m.label}
+            </Button>
+          ))}
+        </div>
+      </div>
+
+      <div className="space-y-1.5">
         <Label className="text-xs">Model</Label>
         <Select value={s.model} onValueChange={(v) => updateLocal({ model: v })}>
           <SelectTrigger className="w-full h-8 text-xs">
@@ -481,6 +508,7 @@ function PromptWriterBlock({ blockId, setOutput, registerExecute, setStatusMessa
         </div>
         <CollapsibleContent>
           <Textarea value={activeSystemPrompt}
+            aria-label="System prompt"
             onChange={(e) => updateLocal({ system_prompt: e.target.value })}
             className="min-h-[60px] max-h-[480px] resize-y overflow-y-auto mt-1.5 text-xs" />
         </CollapsibleContent>
