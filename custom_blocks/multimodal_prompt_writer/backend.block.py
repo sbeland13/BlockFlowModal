@@ -99,7 +99,7 @@ def get_settings() -> JSONResponse:
     settings = state._get_writer_settings()
     return JSONResponse({
         "ok": True,
-        "has_api_key": bool(config.OPENROUTER_API_KEY),
+        "has_api_key": bool(services.openrouter_api_key()),
         "settings": settings,
         "fanout_limits": {
             "max_variants": config.PROMPT_WRITER_FANOUT_MAX_VARIANTS,
@@ -114,7 +114,7 @@ async def save_settings(request: Request) -> JSONResponse:
     updated = state._update_writer_settings(**payload)
     return JSONResponse({
         "ok": True,
-        "has_api_key": bool(config.OPENROUTER_API_KEY),
+        "has_api_key": bool(services.openrouter_api_key()),
         "settings": updated,
         "fanout_limits": {
             "max_variants": config.PROMPT_WRITER_FANOUT_MAX_VARIANTS,

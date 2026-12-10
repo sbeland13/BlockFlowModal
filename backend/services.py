@@ -8,7 +8,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from backend import config, db, media_meta, state
+from backend import config, db, media_meta, settings_store, state
 
 
 def _now() -> float:
@@ -56,9 +56,19 @@ def _request_json_with_headers(
         raise RuntimeError(f"Request failed: {e}") from e
 
 
+def openrouter_api_key() -> str:
+    """The OpenRouter key: Settings -> Credentials first, then OPENROUTER_API_KEY.
+
+    Read on every call so a key saved or rotated in Settings applies without a
+    restart.
+    """
+    saved = (settings_store.get_credential("openrouter_api_key") or "").strip()
+    return saved or config.OPENROUTER_API_KEY.strip()
+
+
 def _openrouter_headers() -> dict[str, str]:
     headers = {
-        "Authorization": f"Bearer {config.OPENROUTER_API_KEY}",
+        "Authorization": f"Bearer {openrouter_api_key()}",
         "Content-Type": "application/json",
     }
     if config.OPENROUTER_SITE_URL:
@@ -69,8 +79,8 @@ def _openrouter_headers() -> dict[str, str]:
 
 
 def _openrouter_request_json(method: str, path: str, payload: dict[str, Any] | None = None, timeout: int = 60) -> dict[str, Any]:
-    if not config.OPENROUTER_API_KEY:
-        raise RuntimeError("OPENROUTER_API_KEY is missing")
+    if not openrouter_api_key():
+        raise RuntimeError("OpenRouter API key is missing: add it in Settings -> Credentials")
     url = f"{config.OPENROUTER_API_BASE.rstrip('/')}/{path.lstrip('/')}"
     return _request_json_with_headers(method, url, _openrouter_headers(), payload=payload, timeout=timeout)
 

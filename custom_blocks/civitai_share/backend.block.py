@@ -605,10 +605,13 @@ def auto_tags(body: dict) -> JSONResponse:
 
     Sync (threadpool) — does a blocking OpenRouter HTTP call; see the note on `share`.
     """
-    from backend import config
+    from backend import config, services
 
-    if not config.OPENROUTER_API_KEY:
-        return JSONResponse({"ok": False, "error": "OPENROUTER_API_KEY not set"}, status_code=400)
+    if not services.openrouter_api_key():
+        return JSONResponse(
+            {"ok": False, "error": "OpenRouter API key is missing: add it in Settings -> Credentials"},
+            status_code=400,
+        )
 
     media_url = body.get("media_url", "")
     model_name = body.get("model", "")
@@ -654,14 +657,7 @@ def auto_tags(body: dict) -> JSONResponse:
             "temperature": 0.3,
         }).encode()
 
-        headers = {
-            "Authorization": f"Bearer {config.OPENROUTER_API_KEY}",
-            "Content-Type": "application/json",
-        }
-        if config.OPENROUTER_SITE_URL:
-            headers["HTTP-Referer"] = config.OPENROUTER_SITE_URL
-        if config.OPENROUTER_APP_NAME:
-            headers["X-Title"] = config.OPENROUTER_APP_NAME
+        headers = services._openrouter_headers()
 
         req = urllib.request.Request(
             f"{config.OPENROUTER_API_BASE}/chat/completions",

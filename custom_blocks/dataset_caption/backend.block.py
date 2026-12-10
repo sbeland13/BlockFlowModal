@@ -258,7 +258,7 @@ def _run_captioning(job_id: str, dataset_dir: Path, model: str,
 def health() -> JSONResponse:
     return JSONResponse({
         "ok": True,
-        "openrouter_key_present": bool(config.OPENROUTER_API_KEY),
+        "openrouter_key_present": bool(services.openrouter_api_key()),
         "default_system_prompt": _render_default_system_prompt(""),
         "default_user_prompt": _render_default_user_prompt(""),
     })
@@ -300,8 +300,8 @@ async def run(request: Request) -> JSONResponse:
 
     if not model:
         return JSONResponse({"ok": False, "error": "model is required"}, status_code=400)
-    if not config.OPENROUTER_API_KEY:
-        return JSONResponse({"ok": False, "error": "OPENROUTER_API_KEY not set in .env"}, status_code=400)
+    if not services.openrouter_api_key():
+        return JSONResponse({"ok": False, "error": "OpenRouter API key is missing: add it in Settings -> Credentials"}, status_code=400)
     try:
         dataset_dir, dataset_name = _resolve_dataset_dir(dataset_spec, dataset_folder)
     except ValueError as exc:
