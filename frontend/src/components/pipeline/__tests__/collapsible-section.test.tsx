@@ -36,6 +36,28 @@ describe('CollapsibleSection', () => {
     expect(screen.queryByText('Toggle me')).not.toBeInTheDocument()
   })
 
+  it('follows the open prop and reports toggles when controlled', async () => {
+    const user = userEvent.setup()
+    const toggles: boolean[] = []
+    const { rerender } = render(
+      <CollapsibleSection label="Prompts" open={false} onOpenChange={(o) => toggles.push(o)}>
+        <span>Controlled</span>
+      </CollapsibleSection>,
+    )
+    expect(screen.queryByText('Controlled')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button'))
+    expect(toggles).toEqual([true])
+    expect(screen.queryByText('Controlled')).not.toBeInTheDocument()
+
+    rerender(
+      <CollapsibleSection label="Prompts" open onOpenChange={(o) => toggles.push(o)}>
+        <span>Controlled</span>
+      </CollapsibleSection>,
+    )
+    expect(screen.getByText('Controlled')).toBeInTheDocument()
+  })
+
   it('renders the badge when provided', () => {
     render(
       <CollapsibleSection label="Section" badge="beta">

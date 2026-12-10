@@ -133,7 +133,9 @@ describe('ComfyGen segment prompt source selection', () => {
 
     renderBlock()
 
-    const fromLabels = await screen.findAllByText(/From 5\. I2V Prompt Writer/)
+    // Count the per-field panels only; the Inputs summary names the writer once more.
+    const fromLabels = (await screen.findAllByText(/From 5\. I2V Prompt Writer/))
+      .filter((el) => !el.closest('[data-testid="comfy-gen-inputs"]'))
     expect(fromLabels.length).toBe(2)
     expect(screen.queryByText(/From 1\. Prompt Writer \(OpenRouter\)/)).not.toBeInTheDocument()
   })

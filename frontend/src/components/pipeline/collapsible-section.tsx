@@ -6,6 +6,9 @@ interface CollapsibleSectionProps {
   defaultOpen?: boolean
   children: React.ReactNode
   trailing?: React.ReactNode
+  /** Controlled open state; omit to let the section manage its own. */
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
 }
 
 export function CollapsibleSection({
@@ -14,8 +17,15 @@ export function CollapsibleSection({
   defaultOpen = false,
   children,
   trailing,
+  open: openProp,
+  onOpenChange,
 }: CollapsibleSectionProps) {
-  const [open, setOpen] = useState(defaultOpen)
+  const [openState, setOpenState] = useState(defaultOpen)
+  const open = openProp ?? openState
+  const setOpen = (next: boolean) => {
+    if (openProp === undefined) setOpenState(next)
+    onOpenChange?.(next)
+  }
   return (
     <div className="space-y-1.5">
       <div className="flex items-center gap-1.5 w-full">
