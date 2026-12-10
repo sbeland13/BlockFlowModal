@@ -64,6 +64,9 @@ export function PresetsPageBody() {
     presetId: string
     message: string
   } | null>(null)
+  // Presets whose delete request is still running. A Set, so two uninstalls
+  // in flight at once each keep their label until their own request ends.
+  const [uninstallingIds, setUninstallingIds] = useState<ReadonlySet<string>>(() => new Set())
 
   const refresh = useCallback(async (opts?: { syncInstalled?: boolean }) => {
     setManifestErr(null)
@@ -170,6 +173,7 @@ export function PresetsPageBody() {
     if (!uninstallTarget) return
     const { presetId } = uninstallTarget
     setUninstallTarget(null)
+    setUninstallingIds((prev) => new Set(prev).add(presetId))
     try {
       const result = await uninstallPreset(presetId)
       if (!result.ok && result.errors.length > 0) {
@@ -178,9 +182,17 @@ export function PresetsPageBody() {
           .join('\n')
         setActionErr(`Partial uninstall: ${result.deleted_count} deleted, ${result.errors.length} failed.\n${detail}`)
       }
+      // Refresh before clearing the label so the button goes straight from
+      // "Uninstalling…" to "Install" without flashing "Uninstall" again.
       await refresh()
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : String(err))
+    } finally {
+      setUninstallingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(presetId)
+        return next
+      })
     }
   }
 
@@ -335,6 +347,7 @@ export function PresetsPageBody() {
                 installedSummary={row.installed}
                 selected={selectedRow?.preset.id === row.preset.id}
                 installing={progress?.state === 'running' && progress.preset_id === row.preset.id}
+                uninstalling={uninstallingIds.has(row.preset.id)}
                 disableAction={progress?.state === 'running'}
                 onSelect={() => setSelectedPresetId(row.preset.id)}
                 onInstall={() => handleInstall(row.preset.id)}
@@ -346,6 +359,7 @@ export function PresetsPageBody() {
         <PresetDetailPanel
           row={selectedRow}
           installing={!!selectedRow && progress?.state === 'running' && progress.preset_id === selectedRow.preset.id}
+          uninstalling={!!selectedRow && uninstallingIds.has(selectedRow.preset.id)}
           disableAction={progress?.state === 'running'}
           onInstall={() => selectedRow && handleInstall(selectedRow.preset.id)}
           onUninstall={() => selectedRow && handleUninstall(selectedRow.preset.id)}
@@ -594,6 +608,7 @@ function PresetCatalogRow({
   installedSummary,
   selected,
   installing,
+  uninstalling,
   disableAction,
   onSelect,
   onInstall,
@@ -604,6 +619,7 @@ function PresetCatalogRow({
   installedSummary: InstalledPresetSummary | null
   selected: boolean
   installing: boolean
+  uninstalling: boolean
   disableAction: boolean
   onSelect: () => void
   onInstall: () => void
@@ -636,8 +652,8 @@ function PresetCatalogRow({
       </dl>
       <div className="flex items-start justify-end">
         {installed ? (
-          <Button type="button" size="sm" variant="destructive" onClick={onUninstall} disabled={disableAction}>
-            Uninstall
+          <Button type="button" size="sm" variant="destructive" onClick={onUninstall} disabled={disableAction || uninstalling}>
+            {uninstalling ? 'Uninstalling…' : 'Uninstall'}
           </Button>
         ) : (
           <Button type="button" size="sm" onClick={onInstall} disabled={disableAction}>
@@ -652,12 +668,14 @@ function PresetCatalogRow({
 function PresetDetailPanel({
   row,
   installing,
+  uninstalling,
   disableAction,
   onInstall,
   onUninstall,
 }: {
   row: { preset: PresetManifestEntry; installed: InstalledPresetSummary | null } | null
   installing: boolean
+  uninstalling: boolean
   disableAction: boolean
   onInstall: () => void
   onUninstall: () => void
@@ -702,8 +720,8 @@ function PresetDetailPanel({
       )}
       <div className="mt-5">
         {installed ? (
-          <Button type="button" size="sm" variant="destructive" onClick={onUninstall} disabled={disableAction}>
-            Uninstall preset
+          <Button type="button" size="sm" variant="destructive" onClick={onUninstall} disabled={disableAction || uninstalling}>
+            {uninstalling ? 'Uninstalling preset…' : 'Uninstall preset'}
           </Button>
         ) : (
           <Button type="button" size="sm" onClick={onInstall} disabled={disableAction}>
