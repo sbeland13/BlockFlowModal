@@ -33,6 +33,7 @@ import {
   type WorkflowSetting,
 } from '@/lib/settings/client'
 import { CollapsibleSection } from '@/components/pipeline/collapsible-section'
+import { ComfyGenInputsSummary } from '@/components/pipeline/comfy-gen-inputs-summary'
 import { PresetRecommendationsTooltip } from '@/components/pipeline/preset-recommendations-tooltip'
 import { SourceModeControl } from '@/components/pipeline/source-mode-control'
 import {
@@ -52,6 +53,14 @@ import {
   type BlockComponentProps,
 } from '@/lib/pipeline/registry'
 import { MANUAL_SOURCE, useBlockBindings } from '@/lib/pipeline/block-bindings'
+import {
+  isGenericPromptLabel,
+  promptFieldLabels,
+  promptGroupLabel,
+  summarizeWorkflowInputs,
+  type MediaKind,
+  type WriterOption,
+} from '@/lib/comfy-gen-inputs'
 import {
   buildOverrides as buildOverridesPure,
   computeAutomationAxes as computeAxesPure,
@@ -126,6 +135,11 @@ interface KSamplerInfo {
   // cache (no class_type switch; presence of the field is the discriminator).
   sampler_options?: string[]
   scheduler_options?: string[]
+}
+
+// Prompt fields with titles nobody chose share one "Prompts" section.
+function promptGroupKey(label: string): string {
+  return isGenericPromptLabel(label) ? '__prompt__' : label
 }
 
 interface TextOverrideInfo {
@@ -531,7 +545,7 @@ function ComfyGenBlock({
   setOutputHint,
   setHeaderActions,
 }: BlockComponentProps) {
-  const { pipeline, addBlock, resetRuntimeFromBlock, getUpstreamProducerValues } = usePipeline()
+  const { pipeline, addBlock, resetRuntimeFromBlock, getUpstreamProducers, getUpstreamProducerValues } = usePipeline()
 
   // Endpoint ID resolution (sgs-ui-wisp-las.1 follow-up):
   //   1. localStorage override (user typed something into the field) wins
@@ -1036,6 +1050,53 @@ function ComfyGenBlock({
     // ComfyGen once the queued updatePipeline calls flush.
     addBlock(viewerType, staleMyIndex + upstreamInsertCount + 1)
   }, [getMyIndex, pipeline.blocks, addBlock])
+
+  // Inputs summary: what the loaded workflow takes and where each input comes
+  // from. Media load nodes are required; prompt fields keep the workflow's own
+  // text until the user types or routes them to an upstream Prompt Writer.
+  const promptLabels = useMemo(() => promptFieldLabels(textOverrides), [textOverrides])
+  const [openPromptGroups, setOpenPromptGroups] = useState<Record<string, boolean>>({})
+  const promptsRef = useRef<HTMLDivElement>(null)
+  const inputsSummary = summarizeWorkflowInputs({
+    textOverrides,
+    textValues,
+    textUpstreamFlags,
+    fieldSource: resolveFieldSourceValue,
+    writers: upstreamPromptOptions,
+    writerText: promptTextByBlockId,
+    mediaMappings: nodeMappings,
+    mediaProducers: {
+      image: getUpstreamProducers(blockId, PORT_IMAGE),
+      video: getUpstreamProducers(blockId, PORT_VIDEO),
+    },
+  })
+
+  const routePromptsToWriter = useCallback((writerId: string) => {
+    const keys = textOverrides.map((to) => `${to.node_id}.${to.input_name}`)
+    setTextUpstreamFlags((prev) => ({ ...prev, ...Object.fromEntries(keys.map((k) => [k, true])) }))
+    if (writerId) {
+      setTextFieldSource((prev) => ({ ...prev, ...Object.fromEntries(keys.map((k) => [k, writerId])) }))
+    }
+  }, [textOverrides, setTextUpstreamFlags, setTextFieldSource])
+
+  const editPrompts = useCallback(() => {
+    setOpenPromptGroups(Object.fromEntries(textOverrides.map((to) => [promptGroupKey(to.label), true])))
+    requestAnimationFrame(() => promptsRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' }))
+  }, [textOverrides])
+
+  const pickWriterForPrompts = useCallback((writer: WriterOption) => {
+    routePromptsToWriter(writer.value)
+  }, [routePromptsToWriter])
+
+  // The new writer becomes the closest upstream one, which unset field sources
+  // already default to; record it explicitly when addBlock hands back its id.
+  const addWriterForPrompts = useCallback(() => {
+    routePromptsToWriter(addBlock('promptWriter', getMyIndex()) ?? '')
+  }, [addBlock, getMyIndex, routePromptsToWriter])
+
+  const addMediaSource = useCallback((kind: MediaKind) => {
+    addUpstreamBlocks(loadNodes.filter((n) => n.field === kind))
+  }, [addUpstreamBlocks, loadNodes])
 
   // Parse workflow to detect LoadImage/LoadVideo nodes, KSamplers, empty prompts
   // sgs-ui-2hf: optional `opts.hiddenNodes` from the active preset's
@@ -2108,7 +2169,7 @@ function ComfyGenBlock({
 
   // Group text overrides by their label (node title) for collapsible sections
   const textOverrideGroups = textOverrides.reduce<Record<string, TextOverrideInfo[]>>((acc, to) => {
-    const groupKey = to.label
+    const groupKey = promptGroupKey(to.label)
     if (!acc[groupKey]) acc[groupKey] = []
     acc[groupKey].push(to)
     return acc
@@ -2534,6 +2595,16 @@ function ComfyGenBlock({
             {outputType}
           </span>
         </div>
+      )}
+
+      {workflowJson && (
+        <ComfyGenInputsSummary
+          summary={inputsSummary}
+          onEditPrompts={editPrompts}
+          onUseWriter={pickWriterForPrompts}
+          onAddWriter={addWriterForPrompts}
+          onAddMedia={addMediaSource}
+        />
       )}
 
       {/* sgs-ui-m6c: Detected Inputs panel removed. Upstream upload blocks
@@ -3351,7 +3422,9 @@ function ComfyGenBlock({
         </CollapsibleSection>
       )}
 
-      {/* Text overrides — grouped by node label */}
+      {/* Text overrides — grouped by node label; default-titled prompts share "Prompts" */}
+      {textOverrides.length > 0 && (
+      <div ref={promptsRef} className="space-y-3">
       {Object.entries(textOverrideGroups).map(([groupLabel, items]) => {
         const renderTextField = (to: TextOverrideInfo, showLabel: boolean) => {
           const key = `${to.node_id}.${to.input_name}`
@@ -3364,12 +3437,7 @@ function ComfyGenBlock({
             <div key={key} className="space-y-1">
               <div className="flex items-center justify-between">
                 <Label className="text-xs">
-                  {showLabel ? to.label : (to.field_name || to.input_name)}
-                  {showLabel && to.field_name && (
-                    <span className="ml-1.5 text-[10px] text-muted-foreground font-normal">
-                      {to.field_name}
-                    </span>
-                  )}
+                  {showLabel ? (promptLabels[key] ?? to.label) : (to.field_name || promptLabels[key] || to.input_name)}
                 </Label>
                 {hasUpstreamPrompt && (
                   <Select
@@ -3466,13 +3534,17 @@ function ComfyGenBlock({
         return (
           <CollapsibleSection
             key={groupLabel}
-            label={groupLabel}
+            label={promptGroupLabel(items[0].label, items.length)}
             badge={`${items.length} fields`}
+            open={Boolean(openPromptGroups[groupLabel])}
+            onOpenChange={(open) => setOpenPromptGroups((prev) => ({ ...prev, [groupLabel]: open }))}
           >
             {items.map((to) => renderTextField(to, false))}
           </CollapsibleSection>
         )
       })}
+      </div>
+      )}
 
       {/* Batch confirmation dialog */}
       <Dialog open={showBatchConfirm !== null} onOpenChange={(open) => {
