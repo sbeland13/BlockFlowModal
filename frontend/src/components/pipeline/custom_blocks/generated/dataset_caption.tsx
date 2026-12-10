@@ -175,7 +175,7 @@ function DatasetCaptionBlock({ blockId, inputs, setOutput, registerExecute, setS
         throw new Error('No dataset selected — connect upstream or pick from the dropdown.')
       }
       if (!model) throw new Error('Pick a vision model')
-      if (!health?.openrouter_key_present) throw new Error('OPENROUTER_API_KEY missing in .env')
+      if (!health?.openrouter_key_present) throw new Error('OpenRouter API key missing: add it in Settings → Credentials')
 
       setStatusMessage('Submitting captioning job...')
       const startRes = await fetch('/api/blocks/dataset_caption/run', {
