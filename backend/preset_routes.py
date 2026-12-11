@@ -46,7 +46,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from backend import comfy_gen_cli, config, model_routes, preset_resolver, runpod_api, settings_store
+from backend import civitai_client, comfy_gen_cli, config, model_routes, preset_resolver, runpod_api, settings_store
 
 router = APIRouter()
 
@@ -397,12 +397,8 @@ def _fetch_preset_detail_remote(preset_url: str) -> dict:
 
 
 def _preset_uses_civitai(detail: dict) -> bool:
-    """True iff any model URL in this preset's detail references civitai.com."""
-    for model in detail.get("models") or []:
-        url = (model.get("url") or "").lower()
-        if "civitai.com" in url:
-            return True
-    return False
+    """True iff any model URL in this preset's detail is on a CivitAI domain."""
+    return any(civitai_client.is_civitai_url(model.get("url") or "") for model in detail.get("models") or [])
 
 
 def pick_quickstart_preset() -> dict | None:
@@ -1322,8 +1318,7 @@ def _model_uses_civitai(model: dict) -> bool:
     hostname match (some legacy preset entries omit `source`)."""
     if (model.get("source") or "").lower() == "civitai":
         return True
-    url = (model.get("url") or "").lower()
-    return "civitai.com" in url
+    return civitai_client.is_civitai_url(model.get("url") or "")
 
 
 def _require_credentials_for_preset(preset: dict) -> None:

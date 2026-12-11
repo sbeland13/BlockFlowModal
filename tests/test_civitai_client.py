@@ -114,3 +114,20 @@ def test_fetch_latest_version_no_versions_raises(mocker) -> None:
 
     with pytest.raises(civitai_client.CivitAIRefError):
         civitai_client.fetch_latest_version_for_model(12345)
+
+
+
+def test_version_metadata_lists_every_file_by_id() -> None:
+    from backend.civitai_client import _version_metadata_from_payload
+
+    meta = _version_metadata_from_payload({
+        "id": 67890,
+        "files": [
+            {"id": 11, "name": "model-fp32.safetensors", "primary": True},
+            {"id": 12, "name": "model-fp16.safetensors"},
+            {"name": "no-id.zip"},
+        ],
+    }, fallback_version_id=67890)
+
+    assert meta.primary_file_name == "model-fp32.safetensors"
+    assert meta.file_names == {11: "model-fp32.safetensors", 12: "model-fp16.safetensors"}

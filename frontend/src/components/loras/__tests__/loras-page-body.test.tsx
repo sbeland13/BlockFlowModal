@@ -443,6 +443,30 @@ describe('LorasPageBody — download dialog', () => {
     })
   })
 
+  test('a CivitAI download link from civitai.red downloads that version and file', async () => {
+    vi.mocked(client.listLoras).mockResolvedValue(_listResponse([]))
+    vi.mocked(client.downloadLora).mockResolvedValue(_progress({
+      state: 'queued', filename: 'x.safetensors', source: 'civitai',
+    }))
+
+    render(<LorasPageBody />)
+    await screen.findByText(/No LoRAs/i)
+
+    await clickAddLoraHeader()
+    const dialog = await screen.findByRole('dialog', { name: /Download LoRA/i })
+    await userEvent.type(
+      within(dialog).getByLabelText(/LoRA source/i),
+      'https://civitai.red/api/download/models/3191538?fileId=3072276',
+    )
+    await userEvent.click(within(dialog).getByRole('button', { name: /Download/i }))
+
+    await waitFor(() => {
+      expect(client.downloadLora).toHaveBeenCalledWith(expect.objectContaining({
+        source: 'civitai', version_id: 3191538, file_id: 3072276,
+      }))
+    })
+  })
+
   test('civitai model-only URL is rejected at submit with a corrective hint', async () => {
     vi.mocked(client.listLoras).mockResolvedValue(_listResponse([]))
 

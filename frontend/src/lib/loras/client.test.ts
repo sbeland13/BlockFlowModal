@@ -75,3 +75,36 @@ describe('formatBytes', () => {
     expect(formatBytes(2 * 1024 ** 3)).toBe('2.00 GB')
   })
 })
+
+describe('parseCivitaiInput across CivitAI domains and link shapes', () => {
+  test.each([
+    'https://civitai.red/models/12345?modelVersionId=67890',
+    'https://www.civitai.green/models/12345?modelVersionId=67890',
+    'https://www.civitai.com/models/12345?modelVersionId=67890',
+  ])('reads the version from a model page on %s', (url) => {
+    expect(parseCivitaiInput(url)).toEqual({ versionId: 67890 })
+  })
+
+  test('a download link names the version and the file', () => {
+    expect(parseCivitaiInput('https://civitai.red/api/download/models/3191538?fileId=3072276'))
+      .toEqual({ versionId: 3191538, fileId: 3072276 })
+  })
+
+  test.each([
+    'https://civitai.com/api/download/models/67890',
+    'https://civitai.green/api/download/models/67890?type=Model&format=SafeTensor',
+    'https://civitai.com/api/v1/model-versions/67890',
+  ])('a version link without a file id: %s', (url) => {
+    expect(parseCivitaiInput(url)).toEqual({ versionId: 67890 })
+  })
+
+  test.each([
+    'https://notcivitai.com/models/12345?modelVersionId=67890',
+    'https://civitai.com.example.org/models/12345?modelVersionId=67890',
+    'https://civitai.red/api/download/models/abc',
+    'https://civitai.red/api/download/models/0',
+    'https://civitai.red/api/download/models/67890?fileId=x',
+  ])('rejects look-alike hosts and bad ids: %s', (url) => {
+    expect(parseCivitaiInput(url)).toBeNull()
+  })
+})

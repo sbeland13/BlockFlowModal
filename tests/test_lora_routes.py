@@ -565,6 +565,48 @@ def test_civitai_download_succeeds_when_metadata_fetch_fails(client, monkeypatch
     assert row["base_model"] is None
 
 
+def test_civitai_download_of_one_file_asks_the_worker_for_that_file(client, monkeypatch, mocker) -> None:
+    _configure_endpoint()
+    monkeypatch.setattr(config, "CIVITAI_API_KEY", "")
+    _inline_threads(monkeypatch)
+    payload = {
+        "id": 67890, "modelId": 12345, "baseModel": "Flux.1 D", "trainedWords": [],
+        "files": [
+            {"id": 11, "primary": True, "name": "char-fp32.safetensors", "sizeKB": 200.0},
+            {"id": 12, "name": "char-fp16.safetensors", "sizeKB": 100.0},
+        ],
+    }
+    mocker.patch.object(civitai_client._requests, "get", return_value=_resp(200, payload))
+    captured = []
+    monkeypatch.setattr(lora_routes, "_run_download_streaming",
+                        lambda entries, eid: (captured.append((entries, eid)), (True, {"ok": True}))[1])
+
+    r = client.post("/api/loras/download",
+                    json={"source": "civitai", "version_id": 67890, "file_id": 12})
+
+    assert r.status_code == 202
+    assert r.json()["filename"] == "char-fp16.safetensors"
+    assert captured[0][0] == [{"source": "civitai", "version_id": 67890, "dest": "loras",
+                               "filename": "char-fp16.safetensors"}]
+    assert lora_metadata.get("char-fp16.safetensors")["source_id"] == "67890"
+
+
+def test_civitai_download_of_a_file_the_version_lacks_is_refused(client, monkeypatch, mocker) -> None:
+    _configure_endpoint()
+    monkeypatch.setattr(config, "CIVITAI_API_KEY", "")
+    payload = {"id": 67890, "files": [{"id": 11, "primary": True, "name": "char.safetensors"}]}
+    mocker.patch.object(civitai_client._requests, "get", return_value=_resp(200, payload))
+    started = []
+    monkeypatch.setattr(lora_routes, "_run_download_streaming",
+                        lambda entries, eid: (started.append(entries), (True, {"ok": True}))[1])
+
+    r = client.post("/api/loras/download",
+                    json={"source": "civitai", "version_id": 67890, "file_id": 99})
+
+    assert r.status_code == 400
+    assert started == []
+
+
 def test_url_download_detects_huggingface(client, monkeypatch) -> None:
     _configure_endpoint()
     _inline_threads(monkeypatch)

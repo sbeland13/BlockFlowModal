@@ -35,7 +35,7 @@ export type ModelsListResponse = {
 }
 
 export type ModelDownloadRequest =
-  | { source: 'civitai'; version_id: number; folder: DownloadFolder | string; filename?: string; base_model?: string }
+  | { source: 'civitai'; version_id: number; file_id?: number; folder: DownloadFolder | string; filename?: string; base_model?: string }
   | { source: 'url'; url: string; folder: DownloadFolder | string; filename?: string; base_model?: string }
 
 export type ModelDownloadState = 'idle' | 'queued' | 'running' | 'completed' | 'error'

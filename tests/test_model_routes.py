@@ -554,6 +554,98 @@ def test_civitai_download_explicit_filename_skips_metadata_lookup(client, monkey
     assert captured[0][0][0]["filename"] == "model.safetensors"
 
 
+def _two_file_metadata(version_id, api_key=""):
+    return model_routes.civitai_client.CivitAIVersionMetadata(
+        version_id=version_id, model_id=1, name="v1", base_model="Flux.1 D",
+        trigger_words=[], primary_file_name="model-fp32.safetensors",
+        primary_file_size_kb=None, download_url=None,
+        file_names={11: "model-fp32.safetensors", 12: "model-fp16.safetensors"},
+    )
+
+
+def test_civitai_download_of_one_file_names_that_file(client, monkeypatch) -> None:
+    """A download link's fileId picks that file of the version, so the worker
+    (which selects a CivitAI file by name) fetches it, not the primary one."""
+    _configure_endpoint()
+    model_routes._inline_threads_for_tests(monkeypatch)
+    captured = _stub_streaming(monkeypatch)
+    monkeypatch.setattr(model_routes.civitai_client, "fetch_version_metadata", _two_file_metadata)
+
+    r = client.post("/api/models/download", json={
+        "source": "civitai", "version_id": 67890, "file_id": 12, "folder": "loras",
+    })
+
+    assert r.status_code == 202
+    assert r.json()["filename"] == "model-fp16.safetensors"
+    assert captured[0][0][0]["filename"] == "model-fp16.safetensors"
+
+
+def test_civitai_download_of_a_file_the_version_lacks_is_refused(client, monkeypatch) -> None:
+    _configure_endpoint()
+    captured = _stub_streaming(monkeypatch)
+    monkeypatch.setattr(model_routes.civitai_client, "fetch_version_metadata", _two_file_metadata)
+
+    r = client.post("/api/models/download", json={
+        "source": "civitai", "version_id": 67890, "file_id": 99, "folder": "loras",
+    })
+
+    assert r.status_code == 400
+    assert "99" in r.json()["detail"] and "67890" in r.json()["detail"]
+    assert captured == []
+
+
+def test_a_custom_name_for_a_file_other_than_the_main_one_is_refused(client, monkeypatch) -> None:
+    """The worker only finds a CivitAI file by its own name (else it takes the
+    main file), so renaming a non-main file would fetch the wrong file."""
+    _configure_endpoint()
+    captured = _stub_streaming(monkeypatch)
+    monkeypatch.setattr(model_routes.civitai_client, "fetch_version_metadata", _two_file_metadata)
+
+    r = client.post("/api/models/download", json={
+        "source": "civitai", "version_id": 67890, "file_id": 12, "folder": "loras",
+        "filename": "my-name.safetensors",
+    })
+
+    assert r.status_code == 400
+    assert "model-fp16.safetensors" in r.json()["detail"]
+    assert captured == []
+
+
+def test_a_custom_name_for_the_main_file_is_kept(client, monkeypatch) -> None:
+    _configure_endpoint()
+    model_routes._inline_threads_for_tests(monkeypatch)
+    captured = _stub_streaming(monkeypatch)
+    monkeypatch.setattr(model_routes.civitai_client, "fetch_version_metadata", _two_file_metadata)
+
+    r = client.post("/api/models/download", json={
+        "source": "civitai", "version_id": 67890, "file_id": 11, "folder": "loras",
+        "filename": "my-name.safetensors",
+    })
+
+    assert r.status_code == 202
+    assert captured[0][0][0]["filename"] == "my-name.safetensors"
+
+
+def test_civitai_download_of_one_file_fails_when_civitai_cannot_be_asked(client, monkeypatch) -> None:
+    """Without metadata the worker would fall back to the primary file, which
+    may not be the linked one, so refuse instead of guessing."""
+    _configure_endpoint()
+    captured = _stub_streaming(monkeypatch)
+
+    def _boom(version_id, api_key=""):
+        raise RuntimeError("civitai unreachable")
+
+    monkeypatch.setattr(model_routes.civitai_client, "fetch_version_metadata", _boom)
+
+    r = client.post("/api/models/download", json={
+        "source": "civitai", "version_id": 67890, "file_id": 12, "folder": "loras",
+    })
+
+    assert r.status_code == 502
+    assert "civitai unreachable" in r.json()["detail"]
+    assert captured == []
+
+
 def test_filename_from_url_appends_safetensors_when_extensionless() -> None:
     # gonzalomo-xlfluxpony case: URL path segment with no model extension.
     assert model_routes._filename_from_url(

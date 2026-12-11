@@ -43,6 +43,7 @@ from backend.lora_routes import (
     CACHE_STALE_AFTER_SEC,
     _comfy_gen_error_message,
     _loads_comfy_gen_stdout,
+    civitai_file_for_download,
 )
 
 router = APIRouter()
@@ -83,6 +84,8 @@ class ModelDownloadRequest(BaseModel):
     source: str = Field(description="'civitai' | 'url'")
     folder: str
     version_id: int | None = None
+    # One file of the version (a download link's ?fileId=); else its main file.
+    file_id: int | None = None
     url: str | None = None
     filename: str | None = None
     base_model: str | None = None
@@ -720,7 +723,9 @@ def download_model_route(body: ModelDownloadRequest) -> JSONResponse:
             # disk == cache, so we must resolve it up front. Graceful: a metadata
             # miss keeps the synthetic fallback rather than failing the download.
             resolved_name: str | None = None
-            if not body.filename:
+            if body.file_id is not None:
+                _meta, resolved_name = civitai_file_for_download(body.version_id, body.file_id, body.filename)
+            elif not body.filename:
                 try:
                     meta = civitai_client.fetch_version_metadata(
                         body.version_id, api_key=config.CIVITAI_API_KEY,
