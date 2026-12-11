@@ -409,6 +409,18 @@ export type InstalledPresetSummary = {
   // Names only — bodies live behind getInstalledPreset. Enumerated by the
   // ComfyGen block dropdown as one entry per (preset, workflow).
   workflows: { name: string }[]
+  // 'registry' for registry presets; 'uploaded' for a user's own workflow
+  // that was prepared on Modal (Presets → Uploaded workflows).
+  source?: 'registry' | 'uploaded'
+  // Uploaded workflows only: what the Modal prepare could not install.
+  prepare?: UploadedPrepareSummary
+}
+
+export type UploadedPrepareSummary = {
+  source_format: 'ui' | 'api' | null
+  prepared_at: string | null
+  missing_models: string[]
+  missing_node_types: string[]
 }
 
 // sgs-ui-gb4: author-declared knob on a workflow node, surfaced as a row in
@@ -462,6 +474,23 @@ export async function getPresetManifest(opts: { refresh?: boolean } = {}): Promi
   const res = await fetch(`/api/presets/manifest${qs}`, { method: 'GET' })
   await _throwIfNonOk(res)
   return (await res.json()) as PresetManifest
+}
+
+// The pipeline stays mounted while other pages are open, so a ComfyGen block
+// never remounts to pick up presets installed, removed or uploaded on the
+// Presets page. The Presets page announces each change; blocks re-fetch.
+const INSTALLED_PRESETS_CHANGED_EVENT = 'blockflow:installed-presets-changed'
+
+export function notifyInstalledPresetsChanged(): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new Event(INSTALLED_PRESETS_CHANGED_EVENT))
+}
+
+/** Call `listener` on each notice; returns the unsubscribe function. */
+export function subscribeInstalledPresetsChanged(listener: () => void): () => void {
+  if (typeof window === 'undefined') return () => {}
+  window.addEventListener(INSTALLED_PRESETS_CHANGED_EVENT, listener)
+  return () => window.removeEventListener(INSTALLED_PRESETS_CHANGED_EVENT, listener)
 }
 
 export async function listInstalledPresets(): Promise<InstalledPresetSummary[]> {

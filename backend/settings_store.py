@@ -107,6 +107,7 @@ def init_db() -> None:
                     pod_id TEXT,
                     install_mode TEXT,
                     cost_per_hr_at_spawn REAL,
+                    source TEXT,
                     installed_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -132,6 +133,12 @@ def init_db() -> None:
                 conn.execute("ALTER TABLE settings_installed_presets ADD COLUMN install_mode TEXT")
             if "cost_per_hr_at_spawn" not in ip_cols:
                 conn.execute("ALTER TABLE settings_installed_presets ADD COLUMN cost_per_hr_at_spawn REAL")
+            # Uploaded workflows (prepared on Modal from a user's file) share
+            # this table so the ComfyGen picker lists them with the presets.
+            # 'registry' rows come from the preset registry; NULL reads as
+            # 'registry' for rows written before this column existed.
+            if "source" not in ip_cols:
+                conn.execute("ALTER TABLE settings_installed_presets ADD COLUMN source TEXT")
             conn.commit()
         finally:
             conn.close()
@@ -432,6 +439,7 @@ def record_installed_preset(
     pod_id: str | None = None,
     install_mode: str | None = None,
     cost_per_hr_at_spawn: float | None = None,
+    source: str = "registry",
 ) -> None:
     """Upsert an installed-preset row. workflow_json is stored as a string
     (the caller stringifies the dict) so the table stays opaque to schema
@@ -439,7 +447,8 @@ def record_installed_preset(
     /runpod-volume paths created by this install — handed to `comfy-gen
     delete` on uninstall. pod_id / install_mode / cost_per_hr_at_spawn
     (sgs-ui-8ww) capture which CPU installer pod did the work so the UI can
-    surface a post-install cost summary."""
+    surface a post-install cost summary. source is 'registry' for registry
+    presets and 'uploaded' for workflows prepared from a user's file."""
     now = _now()
     paths_json = json.dumps(installed_paths) if installed_paths else None
     with _lock:
@@ -450,8 +459,8 @@ def record_installed_preset(
                 INSERT INTO settings_installed_presets
                     (preset_id, version, disk_size_gb, workflow_json,
                      installed_paths, pod_id, install_mode,
-                     cost_per_hr_at_spawn, installed_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     cost_per_hr_at_spawn, source, installed_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(preset_id) DO UPDATE SET
                     version=excluded.version,
                     disk_size_gb=excluded.disk_size_gb,
@@ -460,10 +469,11 @@ def record_installed_preset(
                     pod_id=excluded.pod_id,
                     install_mode=excluded.install_mode,
                     cost_per_hr_at_spawn=excluded.cost_per_hr_at_spawn,
+                    source=excluded.source,
                     updated_at=excluded.updated_at
                 """,
                 (preset_id, version, disk_size_gb, workflow_json, paths_json,
-                 pod_id, install_mode, cost_per_hr_at_spawn, now, now),
+                 pod_id, install_mode, cost_per_hr_at_spawn, source, now, now),
             )
             conn.commit()
         finally:
@@ -477,7 +487,9 @@ def list_installed_presets() -> list[dict]:
     try:
         rows = conn.execute(
             """
-            SELECT preset_id, version, disk_size_gb, installed_at, updated_at
+            SELECT preset_id, version, disk_size_gb,
+                   COALESCE(source, 'registry') AS source,
+                   installed_at, updated_at
             FROM settings_installed_presets
             ORDER BY preset_id
             """
@@ -495,7 +507,9 @@ def get_installed_preset(preset_id: str) -> dict | None:
             """
             SELECT preset_id, version, disk_size_gb, workflow_json,
                    installed_paths, pod_id, install_mode,
-                   cost_per_hr_at_spawn, installed_at, updated_at
+                   cost_per_hr_at_spawn,
+                   COALESCE(source, 'registry') AS source,
+                   installed_at, updated_at
             FROM settings_installed_presets
             WHERE preset_id = ?
             """,

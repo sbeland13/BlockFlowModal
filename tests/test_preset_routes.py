@@ -56,7 +56,7 @@ def _install_preset_success_proc(num_files: int = 1, paths: list[str] | None = N
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from backend import preset_routes, settings_store  # noqa: E402
+from backend import config, preset_routes, settings_store  # noqa: E402
 
 
 @pytest.fixture
@@ -67,6 +67,8 @@ def app(tmp_path, monkeypatch):
     # Isolate the manifest cache to a per-test tmp file so cross-test bleed
     # can't happen.
     monkeypatch.setattr(preset_routes, "_CACHE_PATH", tmp_path / "manifest_cache.json")
+    # Never read the real volume listing from the user's machine.
+    monkeypatch.setattr(config, "COMFY_GEN_INFO_CACHE_PATH", tmp_path / "volume_listing.json")
     # Reset the in-memory cache between tests
     preset_routes._cache_reset()
 
@@ -1410,3 +1412,128 @@ def test_refresh_installed_route_returns_summary(client, mocker):
     assert r.status_code == 200
     body = r.json()
     assert {p["preset_id"] for p in body["refreshed"]} == {"wan-animate"}
+
+
+# === uploaded workflows (prepared from a user's file) =======================
+
+def _record_uploaded(preset_id="uploaded-flow", name="flow", missing_models=None, missing_node_types=None):
+    settings_store.record_installed_preset(
+        preset_id=preset_id,
+        version="uploaded",
+        workflow_json=json.dumps({
+            "workflows": [{"name": name, "json": {"1": {"class_type": "KSampler", "inputs": {}}}}],
+            "recommendations": {"global": [], "workflows": {}},
+            "prepare": {
+                "source_format": "ui",
+                "prepared_at": "2026-12-10T10:00:00+00:00",
+                "installed_nodes": [],
+                "downloaded_models": [],
+                "missing_models": missing_models or [],
+                "missing_node_types": missing_node_types or [],
+            },
+        }),
+        source="uploaded",
+    )
+
+
+def test_list_installed_marks_uploaded_workflows_and_their_prepare_summary(client):
+    settings_store.record_installed_preset(
+        preset_id="qwen-image-lighting", version="0.2.0", disk_size_gb=65, workflow_json="{}",
+    )
+    _record_uploaded(missing_models=["gone.safetensors"], missing_node_types=["Mystery"])
+
+    installed = {p["preset_id"]: p for p in client.get("/api/presets/installed").json()["installed"]}
+
+    assert installed["qwen-image-lighting"]["source"] == "registry"
+    assert "prepare" not in installed["qwen-image-lighting"]
+    assert installed["uploaded-flow"]["source"] == "uploaded"
+    assert installed["uploaded-flow"]["workflows"] == [{"name": "flow"}]
+    assert installed["uploaded-flow"]["prepare"] == {
+        "source_format": "ui",
+        "prepared_at": "2026-12-10T10:00:00+00:00",
+        "missing_models": ["gone.safetensors"],
+        "missing_node_types": ["Mystery"],
+    }
+
+
+def _write_volume_listing(models: dict[str, list]) -> None:
+    """The Models page's cached listing of what is on the volume."""
+    config.COMFY_GEN_INFO_CACHE_PATH.write_text(json.dumps({
+        "version": 2,
+        "fetched_at": 1796922474.0,
+        "model_folders": list(models),
+        "models": {folder: files for folder, files in models.items() if folder != "loras"},
+        "loras": models.get("loras", []),
+    }), encoding="utf-8")
+
+
+def test_uploaded_workflows_stop_listing_models_that_are_now_on_the_volume(client):
+    _record_uploaded(missing_models=[
+        "qwen_image_pid.pth", "gemma_2_2b_it_elm_bf16.safetensors", "Flux\\nested.safetensors",
+        "gone.safetensors", "style.safetensors",
+    ])
+    _write_volume_listing({
+        "diffusion_models": [{"filename": "qwen_image_pid.pth", "size_bytes": 1}, {"filename": "Flux/nested.safetensors"}],
+        "text_encoders": ["gemma_2_2b_it_elm_bf16.safetensors"],
+        "loras": ["style.safetensors"],
+    })
+
+    prepare = client.get("/api/presets/installed").json()["installed"][0]["prepare"]
+
+    assert prepare["missing_models"] == ["gone.safetensors"]
+    # What was stored at prepare time is left as it was.
+    stored = json.loads(settings_store.get_installed_preset("uploaded-flow")["workflow_json"])
+    assert len(stored["prepare"]["missing_models"]) == 5
+
+
+def test_uploaded_workflows_keep_their_missing_models_without_a_volume_listing(client):
+    _record_uploaded(missing_models=["qwen_image_pid.pth"])
+    config.COMFY_GEN_INFO_CACHE_PATH.write_text("not json", encoding="utf-8")
+
+    prepare = client.get("/api/presets/installed").json()["installed"][0]["prepare"]
+
+    assert prepare["missing_models"] == ["qwen_image_pid.pth"]
+
+
+def test_installed_detail_serves_an_uploaded_workflow_like_a_preset(client):
+    _record_uploaded()
+
+    body = client.get("/api/presets/installed/uploaded-flow").json()
+
+    assert body["source"] == "uploaded"
+    assert body["workflow_json"] == [{"name": "flow", "json": {"1": {"class_type": "KSampler", "inputs": {}}}}]
+
+
+def test_rows_written_before_uploads_existed_read_as_registry(client):
+    settings_store.record_installed_preset(preset_id="old", version="0.1.0", workflow_json="{}")
+
+    assert settings_store.get_installed_preset("old")["source"] == "registry"
+    assert settings_store.list_installed_presets()[0]["source"] == "registry"
+
+
+def test_refresh_installed_presets_leaves_uploaded_workflows_alone(client):
+    _record_uploaded()
+    before = settings_store.get_installed_preset("uploaded-flow")
+
+    def _fake_get(url, **kw):
+        if "manifest.json" in url:
+            return _mock_response(_manifest([]))
+        return _mock_response({}, status=404)
+
+    import unittest.mock as _mock
+    with _mock.patch.object(preset_routes._cffi_requests, "get", side_effect=_fake_get):
+        summary = preset_routes.refresh_installed_presets()
+
+    assert summary == {"refreshed": [], "skipped": [], "errors": []}
+    assert settings_store.get_installed_preset("uploaded-flow") == before
+
+
+def test_removing_an_uploaded_workflow_drops_it_without_deleting_volume_files(client, monkeypatch):
+    _record_uploaded()
+    monkeypatch.setattr(preset_routes, "_delete_paths", lambda *a, **k: pytest.fail("must not delete files"))
+
+    r = client.post("/api/presets/uninstall/uploaded-flow")
+
+    assert r.status_code == 200
+    assert r.json()["ok"] is True
+    assert settings_store.get_installed_preset("uploaded-flow") is None

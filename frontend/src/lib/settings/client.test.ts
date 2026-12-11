@@ -10,6 +10,8 @@
  */
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import {
+  notifyInstalledPresetsChanged,
+  subscribeInstalledPresetsChanged,
   deleteCredential,
   deleteEndpoint,
   getAppPref,
@@ -932,5 +934,24 @@ describe('installPreset (sgs-ui-41c structured refusal)', () => {
 
     await expect(installPreset('x')).rejects.toThrow('plain string error')
     await expect(installPreset('x')).rejects.not.toBeInstanceOf(InstallRefusedError)
+  })
+})
+
+
+describe('installed presets change notice', () => {
+  test('subscribers hear each notice until they unsubscribe', () => {
+    const first = vi.fn()
+    const second = vi.fn()
+    const stopFirst = subscribeInstalledPresetsChanged(first)
+    const stopSecond = subscribeInstalledPresetsChanged(second)
+
+    notifyInstalledPresetsChanged()
+    stopFirst()
+    notifyInstalledPresetsChanged()
+    stopSecond()
+    notifyInstalledPresetsChanged()
+
+    expect(first).toHaveBeenCalledTimes(1)
+    expect(second).toHaveBeenCalledTimes(2)
   })
 })

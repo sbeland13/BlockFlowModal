@@ -13,6 +13,7 @@ import {
   installPreset,
   InstallRefusedError,
   listInstalledPresets,
+  notifyInstalledPresetsChanged,
   refreshInstalledPresets,
   uninstallPreset,
   type InstallProgress,
@@ -38,11 +39,14 @@ import { AlertPanel } from '@/components/alert-panel'
 import { EmptyState } from '@/components/empty-state'
 import { PageHeader } from '@/components/page-header'
 import { Skeleton } from '@/components/ui/skeleton'
+import { UploadedWorkflows } from './uploaded-workflows'
 
 export function PresetsPageBody() {
   const [manifest, setManifest] = useState<PresetManifest | null>(null)
   const [manifestErr, setManifestErr] = useState<string | null>(null)
   const [installed, setInstalled] = useState<InstalledPresetSummary[]>([])
+  const [installedStatus, setInstalledStatus] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [installedErr, setInstalledErr] = useState<string | null>(null)
   const [progress, setProgress] = useState<InstallProgress | null>(null)
   const [actionErr, setActionErr] = useState<string | null>(null)
   // sgs-ui-41c: separate structured-refusal state so the UI can render a
@@ -67,6 +71,20 @@ export function PresetsPageBody() {
   // Presets whose delete request is still running. A Set, so two uninstalls
   // in flight at once each keep their label until their own request ends.
   const [uninstallingIds, setUninstallingIds] = useState<ReadonlySet<string>>(() => new Set())
+
+  const reloadInstalled = useCallback(async () => {
+    try {
+      setInstalled(await listInstalledPresets())
+      setInstalledErr(null)
+      setInstalledStatus('ready')
+      // Lets ComfyGen blocks (mounted in the background) refresh their list.
+      notifyInstalledPresetsChanged()
+    } catch (err) {
+      setInstalled([])
+      setInstalledErr(err instanceof Error ? err.message : String(err))
+      setInstalledStatus('error')
+    }
+  }, [])
 
   const refresh = useCallback(async (opts?: { syncInstalled?: boolean }) => {
     setManifestErr(null)
@@ -101,12 +119,8 @@ export function PresetsPageBody() {
         setRefreshing(false)
       }
     }
-    try {
-      setInstalled(await listInstalledPresets())
-    } catch {
-      setInstalled([])
-    }
-  }, [])
+    await reloadInstalled()
+  }, [reloadInstalled])
 
   useEffect(() => {
     refresh()
@@ -197,6 +211,7 @@ export function PresetsPageBody() {
   }
 
   const installedIds = new Set(installed.map((p) => p.preset_id))
+  const uploadedWorkflows = useMemo(() => installed.filter((p) => p.source === 'uploaded'), [installed])
   const installedById = useMemo(() => new Map(installed.map((p) => [p.preset_id, p])), [installed])
   const catalogRows = useMemo(
     () => (manifest?.presets ?? []).map((preset) => ({
@@ -237,7 +252,7 @@ export function PresetsPageBody() {
     <main className="mx-auto max-w-7xl px-6 pt-24 pb-8 space-y-5 text-sm">
       <PageHeader
         title="Presets"
-        description="Curated model + workflow bundles for ComfyGen."
+        description="Curated model + workflow bundles for ComfyGen, plus your own uploaded workflows."
         actions={
           <Button
             type="button"
@@ -301,6 +316,13 @@ export function PresetsPageBody() {
           {actionErr}
         </AlertPanel>
       )}
+
+      <UploadedWorkflows
+        workflows={uploadedWorkflows}
+        status={installedStatus}
+        loadError={installedErr}
+        onReload={reloadInstalled}
+      />
 
       <section className="grid gap-3 sm:grid-cols-3">
         <CatalogMetric label="Catalog" value={`${catalogRows.length} presets`} />
