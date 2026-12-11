@@ -87,6 +87,7 @@ import {
   mergeSettingsOverrides,
 } from '@/lib/workflow-settings'
 import { dropHidden, hiddenSetFrom } from '@/lib/hide-nodes'
+import { splitBatch } from '@/lib/comfy-gen-batch'
 import {
   cancelPrepare,
   isUiWorkflow,
@@ -98,6 +99,7 @@ import {
 
 const ENDPOINT_KEY = 'comfygen_endpoint_id'
 const RUN_ENDPOINT = '/api/blocks/comfy_gen/run'
+const RUN_BATCH_ENDPOINT = '/api/blocks/comfy_gen/run-batch'
 const STATUS_ENDPOINT = '/api/blocks/comfy_gen/status'
 const CANCEL_ENDPOINT = '/api/blocks/comfy_gen/cancel'
 const PARSE_ENDPOINT = '/api/blocks/comfy_gen/parse-workflow'
@@ -318,7 +320,9 @@ interface BatchState {
   jobs: BatchJobStatus[]
 }
 
-const DEFAULT_BATCH_PARALLEL = 5
+// Modal workers a batch is split across. One worker = one cold start, with
+// ComfyUI running the prompts one after another on models it loaded once.
+const DEFAULT_BATCH_WORKERS = 1
 
 /* ---- Automation UI components ---- */
 
@@ -718,7 +722,9 @@ function ComfyGenBlock({
   const [autoNumeric, setAutoNumeric] = useSessionState<Record<string, string[]>>(`block_${blockId}_automate_numeric`, {})
   const [autoSelect, setAutoSelect] = useSessionState<Record<string, string[]>>(`block_${blockId}_automate_select`, {})
   const [autoText, setAutoText] = useSessionState<Record<string, string[]>>(`block_${blockId}_automate_text`, {})
-  const [maxParallel, setMaxParallel] = useSessionState(`block_${blockId}_max_parallel`, DEFAULT_BATCH_PARALLEL)
+  // A new key on purpose: the old `max_parallel` value (5 by default) sent
+  // each prompt to its own worker; batches now start on one worker.
+  const [batchWorkers, setBatchWorkers] = useSessionState(`block_${blockId}_batch_workers`, DEFAULT_BATCH_WORKERS)
   const [batchState, setBatchState] = useState<BatchState | null>(null)
   const [showBatchConfirm, setShowBatchConfirm] = useState<number | null>(null)
   const [batchExpanded, setBatchExpanded] = useState(false)
@@ -810,6 +816,26 @@ function ComfyGenBlock({
     if (!automateEnabled) return []
     return computeAxesPure({ ksamplers, ksamplerOverrides, loraNodes, loraOverrides, autoNumeric, autoSelect, autoText, textOverrides, textValues, textUpstreamFlags: activeTextUpstreamFlags, moePairs })
   }, [automateEnabled, ksamplers, ksamplerOverrides, loraNodes, loraOverrides, autoNumeric, autoSelect, autoText, textOverrides, textValues, activeTextUpstreamFlags, moePairs])
+  const automationRowShown = automateEnabled && automationAxes.length > 0
+  // An upstream block (e.g. a Prompt Writer set to several prompts) can turn
+  // one run into a batch, so the workers choice is offered then too.
+  const promptsFromUpstream = Object.values(activeTextUpstreamFlags).some(Boolean)
+  const workersPicker = (
+    <>
+      <select
+        aria-label="Modal workers"
+        title="Modal workers to split the batch across. 1 = one cold start; prompts run one after another."
+        className="bg-transparent border border-amber-500/30 rounded px-1 py-0 text-3xs text-amber-400 h-5"
+        value={batchWorkers}
+        onChange={(e) => setBatchWorkers(Number(e.target.value))}
+      >
+        {[1, 2, 3, 5, 8, 10].map((n) => (
+          <option key={n} value={n}>{n}</option>
+        ))}
+      </select>
+      {batchWorkers === 1 ? 'worker' : 'workers'}
+    </>
+  )
 
   const combinationCount = useMemo(() => {
     if (automationAxes.length === 0) return 1
@@ -1960,11 +1986,9 @@ function ComfyGenBlock({
         signal.addEventListener('abort', onAbort, { once: true })
 
         try {
-          const runOne = async (comboOverrides: Record<string, string>, comboIndex: number) => {
-            if (signal.aborted) return
-            const js = jobStatuses[comboIndex]
-            js.status = 'submitted'; js.message = 'Submitting...'; updateBatch(true)
-
+          // One prompt's request: the shared overrides plus this combination,
+          // with an upstream prompt/image spread onto every field bound to it.
+          const comboRequest = (comboOverrides: Record<string, string>) => {
             const merged = { ...baseOverrides, ...comboOverrides }
             // Expand synthetic __upstream_prompt__ key to all upstream-bound text fields
             if (merged.__upstream_prompt__) {
@@ -1988,26 +2012,11 @@ function ComfyGenBlock({
                 }
               }
             }
-            const res = await fetch(RUN_ENDPOINT, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                endpoint_id: endpointId || undefined, workflow,
-                file_inputs: comboFileInputs,
-                overrides: Object.keys(merged).length > 0 ? merged : undefined,
-                lock_seed: lockSeed || undefined,
-                bypass_loras: bypassLoras.length > 0 ? bypassLoras : undefined,
-                added_loras: addedLoras.length > 0 ? serializeAddedLoras(addedLoras) : undefined,
-                power_lora_overrides: powerLoraEntries.length > 0 ? powerLoraEntries : undefined,
-              }),
-            })
-            const data = await res.json()
-            if (!data.ok) {
-              errors.push(data.error || 'Submit failed')
-              js.status = 'failed'; js.message = data.error || 'Submit failed'; updateBatch(true)
-              return
-            }
-            const jid = data.job_id as string
+            return { overrides: merged, file_inputs: comboFileInputs }
+          }
+
+          const trackJob = async (jid: string, comboOverrides: Record<string, string>, comboIndex: number) => {
+            const js = jobStatuses[comboIndex]
             js.jobId = jid
             jobIds.push(jid)
             activeJobIds.add(jid)
@@ -2091,21 +2100,47 @@ function ComfyGenBlock({
             }
           }
 
-          // Sliding window
-          const inFlight = new Set<Promise<void>>()
-          let comboIdx = 0
-          for (const combo of combinations) {
-            if (signal.aborted) break
-            while (inFlight.size >= maxParallel) await Promise.race(inFlight)
-            if (signal.aborted) break
-            const idx = comboIdx++
-            const p = runOne(combo, idx).finally(() => inFlight.delete(p))
-            inFlight.add(p)
-            updateBatch()
-            // Yield to event loop between submissions to keep UI responsive
-            await new Promise((r) => setTimeout(r, 0))
+          // Each worker gets its share of the prompts as ONE Modal call: one
+          // cold start, models loaded once, prompts run one after another.
+          // Every prompt still has its own job and lands as soon as it is done.
+          const runChunk = async (indices: number[]) => {
+            if (signal.aborted) return
+            for (const i of indices) {
+              jobStatuses[i].status = 'submitted'; jobStatuses[i].message = 'Submitting...'
+            }
+            updateBatch(true)
+            let data: { ok?: boolean; job_ids?: unknown; error?: string }
+            try {
+              const res = await fetch(RUN_BATCH_ENDPOINT, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  endpoint_id: endpointId || undefined, workflow,
+                  items: indices.map((i) => comboRequest(combinations[i])),
+                  lock_seed: lockSeed || undefined,
+                  bypass_loras: bypassLoras.length > 0 ? bypassLoras : undefined,
+                  added_loras: addedLoras.length > 0 ? serializeAddedLoras(addedLoras) : undefined,
+                  power_lora_overrides: powerLoraEntries.length > 0 ? powerLoraEntries : undefined,
+                }),
+              })
+              data = await res.json()
+            } catch (e) {
+              data = { ok: false, error: e instanceof Error ? e.message : String(e) }
+            }
+            const ids = Array.isArray(data.job_ids) ? (data.job_ids as string[]) : []
+            if (!data.ok || ids.length !== indices.length) {
+              const message = data.error || 'Submit failed'
+              for (const i of indices) {
+                errors.push(message)
+                jobStatuses[i].status = 'failed'; jobStatuses[i].message = message
+              }
+              updateBatch(true)
+              return
+            }
+            await Promise.all(indices.map((comboIndex, k) => trackJob(ids[k], combinations[comboIndex], comboIndex)))
           }
-          await Promise.all(inFlight)
+
+          await Promise.all(splitBatch(combinations.length, batchWorkers).map(runChunk))
         } finally {
           signal.removeEventListener('abort', onAbort)
           if (batchUpdateTimer) clearTimeout(batchUpdateTimer)
@@ -2225,7 +2260,7 @@ function ComfyGenBlock({
   return (
     <div className="space-y-3">
       {/* Automation combination counter */}
-      {automateEnabled && automationAxes.length > 0 && (
+      {automationRowShown && (
         <div className="flex items-center gap-2 rounded-md border border-amber-500/20 bg-amber-500/5 px-3 py-1.5">
           <svg className="size-3.5 text-amber-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
           <span className="text-[11px] text-amber-400 font-medium">
@@ -2236,17 +2271,14 @@ function ComfyGenBlock({
           </span>
           <span className="flex items-center gap-1 text-[10px] text-muted-foreground shrink-0">
             <svg className="size-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M16 18l6-6-6-6"/><path d="M8 6l-6 6 6 6"/></svg>
-            <select
-              className="bg-transparent border border-amber-500/30 rounded px-1 py-0 text-[10px] text-amber-400 h-5"
-              value={maxParallel}
-              onChange={(e) => setMaxParallel(Number(e.target.value))}
-            >
-              {[1, 2, 3, 5, 8, 10].map((n) => (
-                <option key={n} value={n}>{n}</option>
-              ))}
-            </select>
-            parallel
+            {workersPicker}
           </span>
+        </div>
+      )}
+      {!automationRowShown && promptsFromUpstream && (
+        <div className="flex items-center gap-1 rounded-md border border-border/50 px-3 py-1.5 text-3xs text-muted-foreground">
+          <span className="flex-1">Prompts from upstream blocks run on</span>
+          {workersPicker}
         </div>
       )}
 
@@ -3603,7 +3635,7 @@ function ComfyGenBlock({
             <DialogTitle>Run {showBatchConfirm} combinations?</DialogTitle>
           </DialogHeader>
           <p className="text-sm text-muted-foreground">
-            This will submit {showBatchConfirm} jobs (max {maxParallel} parallel). You can cancel at any time.
+            This will run {showBatchConfirm} jobs on {splitBatch(showBatchConfirm ?? 0, batchWorkers).length} Modal {splitBatch(showBatchConfirm ?? 0, batchWorkers).length === 1 ? 'worker' : 'workers'}. You can cancel at any time.
           </p>
           <DialogFooter>
             <Button variant="outline" onClick={() => { confirmResolverRef.current?.(false); setShowBatchConfirm(null) }}>Cancel</Button>

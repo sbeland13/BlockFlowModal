@@ -2366,6 +2366,115 @@ def _download_output(url: str, job_id: str) -> Path:
     return path
 
 
+def _finish_job_output(job_id: str, result: dict[str, Any], overrides: dict[str, str] | None,
+                       t0: float, stderr_errors: list[str], *,
+                       source: str = "", batch_id: str = "") -> None:
+    """Finish a job from a successful comfy-gen result: save its output
+    locally with generation metadata, or fail with the most useful error."""
+    # Extract output URL from comfy-gen result
+    output_data = result.get("output", {})
+    media_url = output_data.get("url", "")
+    if not media_url:
+        # Build a readable error from available info
+        error_parts: list[str] = []
+
+        # Check for explicit error field
+        if output_data.get("error"):
+            error_parts.append(str(output_data["error"]))
+
+        # Check for ComfyUI node errors (validation failures like missing models)
+        node_errors = output_data.get("node_errors") or result.get("node_errors")
+        if isinstance(node_errors, dict):
+            for node_id, err_info in node_errors.items():
+                if isinstance(err_info, dict):
+                    for msg in err_info.get("errors", []):
+                        detail = msg.get("message", str(msg)) if isinstance(msg, dict) else str(msg)
+                        error_parts.append(f"Node {node_id}: {detail}")
+                else:
+                    error_parts.append(f"Node {node_id}: {err_info}")
+
+        # Check for ComfyUI prompt validation errors in logs field
+        logs = output_data.get("logs") or result.get("logs") or ""
+        if isinstance(logs, str):
+            for line in logs.splitlines():
+                if "Failed to validate" in line or "Value not in list" in line:
+                    error_parts.append(line.strip())
+
+        # Include any validation errors captured from stderr
+        if stderr_errors:
+            error_parts.extend(stderr_errors)
+
+        if not error_parts:
+            # Fallback: show job_id and elapsed for debugging
+            job_ref = output_data.get("job_id", result.get("job_id", ""))[:12]
+            error_parts.append(f"ComfyUI returned no output (job {job_ref}). "
+                               "This usually means a required model is missing or a node failed validation.")
+
+        services._update_job(job_id, status="FAILED",
+                             error="\n".join(error_parts),
+                             elapsed_seconds=round(time.time() - t0, 3))
+        return
+
+    seed = output_data.get("seed")
+    model_hashes = output_data.get("model_hashes") or {}
+    resolution = output_data.get("resolution") or {}
+    remote_job_id = result.get("job_id", "")
+    services._update_job(job_id, video_url=str(media_url), seed=seed,
+                         model_hashes=model_hashes, remote_job_id=remote_job_id)
+
+    try:
+        local_path = _download_output(str(media_url), job_id)
+        local_url = f"/outputs/{local_path.name}"
+        services._update_job(job_id, local_file=str(local_path),
+                             local_video_url=local_url, local_image_url=local_url)
+
+        # Recover the prompt from overrides (any text field, not just `.text`)
+        # if comfy-gen didn't return it. See _extract_override_prompt.
+        override_prompt = _extract_override_prompt(output_data, overrides)
+        # Persist on the job so the frontend run-card metadata panel
+        # (jobAny.prompt) shows it, not just the embedded file metadata.
+        if override_prompt:
+            services._update_job(job_id, prompt=override_prompt)
+
+        meta = media_meta.build_generation_meta(
+            prompt=override_prompt,
+            negative_prompt=output_data.get("negative_prompt", ""),
+            seed=seed,
+            model=output_data.get("model_cls", ""),
+            task_type=output_data.get("task_type", ""),
+            width=resolution.get("width") if isinstance(resolution, dict) else None,
+            height=resolution.get("height") if isinstance(resolution, dict) else None,
+            frames=output_data.get("frames"),
+            fps=output_data.get("fps"),
+            model_hashes=model_hashes or None,
+            lora_hashes=output_data.get("lora_hashes") or None,
+            inference_settings=output_data.get("inference_settings") or None,
+            software="ComfyUI (comfy-gen)",
+        )
+        media_meta.embed_metadata(local_path, meta)
+
+        services._update_job(job_id, status="COMPLETED",
+                             elapsed_seconds=round(time.time() - t0, 3))
+
+        if source == "mcp" and batch_id:
+            try:
+                _upsert_mcp_batch_run(batch_id, job_id, local_url, {
+                    "seed": seed,
+                    "prompt": override_prompt,
+                    "software": "ComfyUI (comfy-gen)",
+                    "job_ids": [job_id],
+                    **({"width": resolution.get("width"), "height": resolution.get("height")}
+                       if isinstance(resolution, dict) and resolution.get("width") else {}),
+                    **({"overrides": overrides} if overrides else {}),
+                })
+            except Exception as e:
+                print(f"[comfy-gen] MCP batch run upsert failed for {job_id}: {e}", flush=True)
+    except Exception as e:
+        services._update_job(job_id, status="COMPLETED_WITH_WARNING",
+                             warning=f"Failed local save: {e}",
+                             elapsed_seconds=round(time.time() - t0, 3))
+
+
 def _run_comfy_job(job_id: str, workflow_path: str, file_inputs: dict[str, str],
                    overrides: dict[str, str] | None = None,
                    endpoint_id: str = "", source: str = "", batch_id: str = "") -> None:
@@ -2473,110 +2582,8 @@ def _run_comfy_job(job_id: str, workflow_path: str, file_inputs: dict[str, str],
             return
 
         # kind == "success" — proceed with the result envelope.
-        result = classification.parsed
-
-        # Extract output URL from comfy-gen result
-        output_data = result.get("output", {})
-        media_url = output_data.get("url", "")
-        if not media_url:
-            # Build a readable error from available info
-            error_parts: list[str] = []
-
-            # Check for explicit error field
-            if output_data.get("error"):
-                error_parts.append(str(output_data["error"]))
-
-            # Check for ComfyUI node errors (validation failures like missing models)
-            node_errors = output_data.get("node_errors") or result.get("node_errors")
-            if isinstance(node_errors, dict):
-                for node_id, err_info in node_errors.items():
-                    if isinstance(err_info, dict):
-                        for msg in err_info.get("errors", []):
-                            detail = msg.get("message", str(msg)) if isinstance(msg, dict) else str(msg)
-                            error_parts.append(f"Node {node_id}: {detail}")
-                    else:
-                        error_parts.append(f"Node {node_id}: {err_info}")
-
-            # Check for ComfyUI prompt validation errors in logs field
-            logs = output_data.get("logs") or result.get("logs") or ""
-            if isinstance(logs, str):
-                for line in logs.splitlines():
-                    if "Failed to validate" in line or "Value not in list" in line:
-                        error_parts.append(line.strip())
-
-            # Include any validation errors captured from stderr
-            if stderr_errors:
-                error_parts.extend(stderr_errors)
-
-            if not error_parts:
-                # Fallback: show job_id and elapsed for debugging
-                job_ref = output_data.get("job_id", result.get("job_id", ""))[:12]
-                error_parts.append(f"ComfyUI returned no output (job {job_ref}). "
-                                   "This usually means a required model is missing or a node failed validation.")
-
-            services._update_job(job_id, status="FAILED",
-                                 error="\n".join(error_parts),
-                                 elapsed_seconds=round(time.time() - t0, 3))
-            return
-
-        seed = output_data.get("seed")
-        model_hashes = output_data.get("model_hashes") or {}
-        resolution = output_data.get("resolution") or {}
-        remote_job_id = result.get("job_id", "")
-        services._update_job(job_id, video_url=str(media_url), seed=seed,
-                             model_hashes=model_hashes, remote_job_id=remote_job_id)
-
-        try:
-            local_path = _download_output(str(media_url), job_id)
-            local_url = f"/outputs/{local_path.name}"
-            services._update_job(job_id, local_file=str(local_path),
-                                 local_video_url=local_url, local_image_url=local_url)
-
-            # Recover the prompt from overrides (any text field, not just `.text`)
-            # if comfy-gen didn't return it. See _extract_override_prompt.
-            override_prompt = _extract_override_prompt(output_data, overrides)
-            # Persist on the job so the frontend run-card metadata panel
-            # (jobAny.prompt) shows it, not just the embedded file metadata.
-            if override_prompt:
-                services._update_job(job_id, prompt=override_prompt)
-
-            meta = media_meta.build_generation_meta(
-                prompt=override_prompt,
-                negative_prompt=output_data.get("negative_prompt", ""),
-                seed=seed,
-                model=output_data.get("model_cls", ""),
-                task_type=output_data.get("task_type", ""),
-                width=resolution.get("width") if isinstance(resolution, dict) else None,
-                height=resolution.get("height") if isinstance(resolution, dict) else None,
-                frames=output_data.get("frames"),
-                fps=output_data.get("fps"),
-                model_hashes=model_hashes or None,
-                lora_hashes=output_data.get("lora_hashes") or None,
-                inference_settings=output_data.get("inference_settings") or None,
-                software="ComfyUI (comfy-gen)",
-            )
-            media_meta.embed_metadata(local_path, meta)
-
-            services._update_job(job_id, status="COMPLETED",
-                                 elapsed_seconds=round(time.time() - t0, 3))
-
-            if source == "mcp" and batch_id:
-                try:
-                    _upsert_mcp_batch_run(batch_id, job_id, local_url, {
-                        "seed": seed,
-                        "prompt": override_prompt,
-                        "software": "ComfyUI (comfy-gen)",
-                        "job_ids": [job_id],
-                        **({"width": resolution.get("width"), "height": resolution.get("height")}
-                           if isinstance(resolution, dict) and resolution.get("width") else {}),
-                        **({"overrides": overrides} if overrides else {}),
-                    })
-                except Exception as e:
-                    print(f"[comfy-gen] MCP batch run upsert failed for {job_id}: {e}", flush=True)
-        except Exception as e:
-            services._update_job(job_id, status="COMPLETED_WITH_WARNING",
-                                 warning=f"Failed local save: {e}",
-                                 elapsed_seconds=round(time.time() - t0, 3))
+        _finish_job_output(job_id, classification.parsed, overrides, t0, stderr_errors,
+                           source=source, batch_id=batch_id)
 
     except Exception as e:
         services._update_job(job_id, status="FAILED", error=str(e),
@@ -2972,30 +2979,22 @@ def _bypass_lora_nodes(workflow: dict, bypass_node_ids: list[str]) -> dict:
     return workflow
 
 
-@router.post("/run")
-async def run(request: Request) -> JSONResponse:
-    """Submit a ComfyUI workflow via comfy-gen CLI."""
-    body = await request.json()
-    # `... or {}` (not `.get(k, {})`): clients may send explicit JSON null for an
-    # empty field (the MCP does), and a null value bypasses the get() default.
+def _shared_run_workflow(body: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], str | None]:
+    """The request's workflow with its LoRA bypass, insertion and power-lora
+    overrides applied, plus the added LoRAs as resolved (actual anchor);
+    or an error for a bad LoRA anchor."""
     workflow = body.get("workflow") or {}
-    raw_file_inputs = body.get("file_inputs") or {}  # {node_id: {field, media_url}}
-    raw_overrides = body.get("overrides") or {}  # {"node_id.param": "value"}
     bypass_loras = body.get("bypass_loras") or []  # list of node_id strings to bypass
     added_loras = body.get("added_loras") or []  # list of {chain_anchor, class_type, lora_name, strength_model, strength_clip?}
     power_lora_overrides = body.get("power_lora_overrides") or []  # list of {node_id, lora_key, on, lora, strength, add?}
-    endpoint_id = str(body.get("endpoint_id") or config.RUNPOD_ENDPOINT_ID or "").strip()
-    source = str(body.get("source") or "").strip()  # "mcp" tags jobs for the Artifacts MCP view
-    batch_id = str(body.get("batch_id") or "").strip()  # groups MCP jobs into one growing gallery run
 
     # Validate + auto-anchor added LoRAs up front so a bad anchor errors loudly
     # rather than being silently dropped during insertion.
     if added_loras:
         added_loras, lora_err = _resolve_added_loras(workflow, added_loras)
         if lora_err:
-            return JSONResponse({"ok": False, "error": lora_err}, status_code=400)
+            return workflow, [], lora_err
 
-    # Apply LoRA bypass + insertion + power-lora overrides before processing
     if bypass_loras or added_loras or power_lora_overrides:
         workflow = copy.deepcopy(workflow)
         if bypass_loras:
@@ -3004,6 +3003,61 @@ async def run(request: Request) -> JSONResponse:
             workflow = _insert_lora_nodes(workflow, added_loras)
         if power_lora_overrides:
             workflow = _apply_power_lora_overrides(workflow, power_lora_overrides)
+    return workflow, added_loras, None
+
+
+def _local_file_inputs(raw_file_inputs: dict[str, Any]) -> tuple[dict[str, str], str | None]:
+    """{node_id: {field, media_url}} → {node_id: local path}; an error names
+    the first file that is not on disk."""
+    file_inputs: dict[str, str] = {}
+    for node_id, mapping in raw_file_inputs.items():
+        media_url = mapping.get("media_url", "") if isinstance(mapping, dict) else ""
+        if not media_url:
+            continue
+        local_path = _resolve_local_path(media_url)
+        if not Path(local_path).exists():
+            return {}, f"File not found for node {node_id}: {local_path}"
+        file_inputs[node_id] = local_path
+    return file_inputs, None
+
+
+def _clean_overrides(raw_overrides: dict[str, Any]) -> dict[str, str]:
+    """{"node_id.param": value} with blank values dropped, values as text."""
+    return {key: str(value) for key, value in raw_overrides.items() if key and str(value).strip()}
+
+
+def _with_random_seeds(workflow: dict[str, Any], overrides: dict[str, str], lock_seed: bool) -> dict[str, str]:
+    """Give every sampler a fresh random seed unless seeds are locked or the
+    user set one."""
+    if lock_seed:
+        return overrides
+    for ks in _detect_ksamplers(workflow):
+        # Use override_map for SamplerCustomAdvanced (targets RandomNoise.noise_seed)
+        om = ks.get("override_map", {})
+        seed_key = om.get("seed", f"{ks['node_id']}.seed")
+        if seed_key not in overrides:  # don't override user-set seed
+            overrides[seed_key] = str(random.randint(0, 2**53))
+    return overrides
+
+
+@router.post("/run")
+async def run(request: Request) -> JSONResponse:
+    """Submit a ComfyUI workflow via comfy-gen CLI."""
+    body = await request.json()
+    # `... or {}` (not `.get(k, {})`): clients may send explicit JSON null for an
+    # empty field (the MCP does), and a null value bypasses the get() default.
+    raw_file_inputs = body.get("file_inputs") or {}  # {node_id: {field, media_url}}
+    raw_overrides = body.get("overrides") or {}  # {"node_id.param": "value"}
+    bypass_loras = body.get("bypass_loras") or []
+    power_lora_overrides = body.get("power_lora_overrides") or []
+    endpoint_id = str(body.get("endpoint_id") or config.RUNPOD_ENDPOINT_ID or "").strip()
+    source = str(body.get("source") or "").strip()  # "mcp" tags jobs for the Artifacts MCP view
+    batch_id = str(body.get("batch_id") or "").strip()  # groups MCP jobs into one growing gallery run
+
+    # Apply LoRA bypass + insertion + power-lora overrides before processing
+    workflow, added_loras, lora_err = _shared_run_workflow(body)
+    if lora_err:
+        return JSONResponse({"ok": False, "error": lora_err}, status_code=400)
 
     if not workflow:
         return JSONResponse({"ok": False, "error": "workflow is required"}, status_code=400)
@@ -3014,32 +3068,14 @@ async def run(request: Request) -> JSONResponse:
     tmp.close()
 
     # Resolve media URLs to local paths for --input flags
-    file_inputs: dict[str, str] = {}
-    for node_id, mapping in raw_file_inputs.items():
-        media_url = mapping.get("media_url", "")
-        if not media_url:
-            continue
-        local_path = _resolve_local_path(media_url)
-        if not Path(local_path).exists():
-            os.unlink(tmp.name)
-            return JSONResponse({"ok": False, "error": f"File not found for node {node_id}: {local_path}"}, status_code=400)
-        file_inputs[node_id] = local_path
+    file_inputs, file_err = _local_file_inputs(raw_file_inputs)
+    if file_err:
+        os.unlink(tmp.name)
+        return JSONResponse({"ok": False, "error": file_err}, status_code=400)
 
-    # Overrides passed as {"node_id.param": "value"} for --override flags
-    overrides: dict[str, str] = {}
-    for key, value in raw_overrides.items():
-        if key and str(value).strip():
-            overrides[key] = str(value)
-
-    # Auto-randomize seed on KSampler nodes unless locked
-    if not body.get("lock_seed", False):
-        ksamplers = _detect_ksamplers(workflow)
-        for ks in ksamplers:
-            # Use override_map for SamplerCustomAdvanced (targets RandomNoise.noise_seed)
-            om = ks.get("override_map", {})
-            seed_key = om.get("seed", f"{ks['node_id']}.seed")
-            if seed_key not in overrides:  # don't override user-set seed
-                overrides[seed_key] = str(random.randint(0, 2**53))
+    # Overrides passed as {"node_id.param": "value"} for --override flags,
+    # with a fresh seed on every sampler unless locked.
+    overrides = _with_random_seeds(workflow, _clean_overrides(raw_overrides), bool(body.get("lock_seed", False)))
 
     job_id = str(uuid.uuid4())
 
@@ -3069,6 +3105,249 @@ async def run(request: Request) -> JSONResponse:
         _publish_event({"type": "mcp", "job_id": job_id, "batch_id": batch_id, "phase": "start"})
 
     return JSONResponse({"ok": True, "job_id": job_id})
+
+
+# ---- Batches: several runs of one workflow in one Modal worker ----
+
+# Upper bound on prompts in one /run-batch request.
+_MAX_BATCH_ITEMS = 200
+# `comfy-gen submit-batch` prints this, then the item's JSON, on stderr as
+# each item finishes (comfy_gen.serverless.BATCH_ITEM_PREFIX).
+_BATCH_ITEM_PREFIX = "[batch-item] "
+
+
+def _structured_overrides(overrides: dict[str, str]) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """{"node_id.param": "value"} → {"node_id": {"param": value}}, typed the
+    way `comfy-gen submit --override` types them: int, else float, else text.
+    The node id is everything before the first dot (subgraph ids like
+    "247:246" keep their colon)."""
+    structured: dict[str, dict[str, Any]] = {}
+    for key, value in overrides.items():
+        node_id, _, param = key.partition(".")
+        if not node_id or not param:
+            return {}, f"Invalid override key {key!r}: use node_id.param"
+        coerced: Any
+        try:
+            coerced = int(value)
+        except ValueError:
+            try:
+                coerced = float(value)
+            except ValueError:
+                coerced = value
+        structured.setdefault(node_id, {})[param] = coerced
+    return structured, None
+
+
+@router.post("/run-batch")
+async def run_batch(request: Request) -> JSONResponse:
+    """Run one workflow several times in ONE Modal worker (one cold start,
+    models loaded once) via `comfy-gen submit-batch`.
+
+    Body: the /run fields that apply to every item (workflow, endpoint_id,
+    lock_seed, bypass_loras, added_loras, power_lora_overrides) plus
+    `items: [{overrides?, file_inputs?}]`. Each item gets its own job id,
+    returned in order, and finishes as soon as its result arrives.
+    """
+    body = await request.json()
+    items = body.get("items")
+    if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
+        return JSONResponse({"ok": False, "error": "items must be a non-empty list of objects"}, status_code=400)
+    if len(items) > _MAX_BATCH_ITEMS:
+        return JSONResponse({"ok": False, "error": f"A batch can hold at most {_MAX_BATCH_ITEMS} items"},
+                            status_code=400)
+    workflow, _added_loras, lora_err = _shared_run_workflow(body)
+    if lora_err:
+        return JSONResponse({"ok": False, "error": lora_err}, status_code=400)
+    if not workflow:
+        return JSONResponse({"ok": False, "error": "workflow is required"}, status_code=400)
+    endpoint_id = str(body.get("endpoint_id") or config.RUNPOD_ENDPOINT_ID or "").strip()
+    lock_seed = bool(body.get("lock_seed", False))
+
+    batch_items: list[dict[str, Any]] = []
+    item_overrides: list[dict[str, str]] = []
+    for number, item in enumerate(items, start=1):
+        file_inputs, file_err = _local_file_inputs(item.get("file_inputs") or {})
+        if file_err:
+            return JSONResponse({"ok": False, "error": f"Item {number}: {file_err}"}, status_code=400)
+        overrides = _with_random_seeds(workflow, _clean_overrides(item.get("overrides") or {}), lock_seed)
+        structured, override_err = _structured_overrides(overrides)
+        if override_err:
+            return JSONResponse({"ok": False, "error": f"Item {number}: {override_err}"}, status_code=400)
+        entry: dict[str, Any] = {}
+        if structured:
+            entry["overrides"] = structured
+        if file_inputs:
+            entry["file_inputs"] = file_inputs
+        batch_items.append(entry)
+        item_overrides.append(overrides)
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as wf_file:
+        json.dump(workflow, wf_file)
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as batch_file:
+        json.dump(batch_items, batch_file)
+
+    job_ids = [str(uuid.uuid4()) for _ in batch_items]
+    with state.JOBS_LOCK:
+        for index, job_id in enumerate(job_ids):
+            record = services._new_job_record(job_id, endpoint_id, {"workflow_file": wf_file.name})
+            record.update(batch_index=index, batch_total=len(job_ids))
+            state.JOBS[job_id] = record
+        state._persist_jobs_locked()
+
+    print(f"[comfy-gen] Batch of {len(job_ids)} jobs: {', '.join(job_ids)}", flush=True)
+    state.EXECUTOR.submit(_run_comfy_batch, job_ids, wf_file.name, batch_file.name, item_overrides, endpoint_id)
+    return JSONResponse({"ok": True, "job_ids": job_ids})
+
+
+def _job_is_active(job_id: str) -> bool:
+    """False once a job finished or was cancelled (it left memory)."""
+    with state.JOBS_LOCK:
+        return job_id in state.JOBS
+
+
+def _parse_batch_item(line: str) -> dict[str, Any] | None:
+    try:
+        item = json.loads(line[len(_BATCH_ITEM_PREFIX):])
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(item, dict) or not isinstance(item.get("batch_index"), int):
+        return None
+    return item
+
+
+def _finish_batch_item(job_id: str, item: dict[str, Any], overrides: dict[str, str],
+                       t0: float, remote_job_id: str) -> None:
+    """Finish one prompt's job from its batch item result."""
+    if not _job_is_active(job_id):
+        return  # cancelled meanwhile: leave it as it is
+    output = item.get("output") if isinstance(item.get("output"), dict) else {}
+    if not item.get("ok", True) and not output.get("url"):
+        extra: dict[str, Any] = {}
+        missing = item.get("missing_models") or output.get("missing_models")
+        if missing:
+            extra["missing_models"] = list(missing)
+        services._update_job(job_id, status="FAILED",
+                             error=str(item.get("error_message") or item.get("error") or "This prompt failed"),
+                             elapsed_seconds=round(time.time() - t0, 3), **extra)
+        return
+    _finish_job_output(job_id, {"output": output, "job_id": remote_job_id}, overrides, t0, [])
+
+
+def _batch_failure(classification: SubmitResult, returncode: int, stdout: str) -> tuple[str, dict[str, Any]]:
+    """Error (and extra job fields) for prompts a failed batch never reached."""
+    if classification.kind == "missing_models":
+        return classification.error_message, {"missing_models": classification.missing_models}
+    if classification.kind == "structured_error":
+        return classification.error_message, {}
+    if classification.kind == "parse_failure":
+        if returncode != 0:
+            return stdout.strip() or f"comfy-gen exited with code {returncode}", {}
+        return f"Invalid JSON from comfy-gen: {stdout[:500]}", {}
+    if returncode != 0:
+        return f"comfy-gen exited with code {returncode}", {}
+    return "comfy-gen returned empty output", {}
+
+
+def _run_comfy_batch(job_ids: list[str], workflow_path: str, batch_path: str,
+                     item_overrides: list[dict[str, str]], endpoint_id: str = "") -> None:
+    """Run a /run-batch request: one `comfy-gen submit-batch` subprocess, its
+    progress shown on the prompt that is running, each prompt's job finished
+    as its item is reported (or from the final result)."""
+    t0 = time.time()
+    total = len(job_ids)
+    finished: set[int] = set()
+    remote_job_id = ""
+
+    def unfinished() -> list[int]:
+        return [i for i in range(total) if i not in finished]
+
+    def update_unfinished(**fields: Any) -> None:
+        for i in unfinished():
+            services._update_job(job_ids[i], **fields)
+
+    def finish(index: int, item: dict[str, Any]) -> None:
+        if not 0 <= index < total or index in finished:
+            return
+        finished.add(index)
+        _finish_batch_item(job_ids[index], item, item_overrides[index], t0, remote_job_id)
+        pending = unfinished()
+        if pending:
+            services._update_job(job_ids[pending[0]], progress_message="Running...")
+
+    def fail_unfinished(error: str, **extra: Any) -> None:
+        for i in unfinished():
+            finished.add(i)
+            services._update_job(job_ids[i], status="FAILED", error=error,
+                                 elapsed_seconds=round(time.time() - t0, 3), **extra)
+
+    try:
+        update_unfinished(status="SUBMITTING")
+        comfy_gen = comfy_gen_cli.resolve_comfy_gen()
+        cmd = comfy_gen.command("submit-batch", workflow_path, batch_path,
+                                "--timeout", str(config.POLL_TIMEOUT_SEC * total))
+        if endpoint_id:
+            cmd.extend(["--endpoint-id", endpoint_id])
+        print(f"[comfy-gen] Batch {job_ids[0]}+{total - 1} command:\n  {' '.join(cmd)}", flush=True)
+
+        env_ctx = comfy_gen_cli.settings_subprocess_env(endpoint_id=endpoint_id, require_runpod=False)
+        with env_ctx as env:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            # Cancelling any prompt stops the shared subprocess.
+            with state.JOBS_LOCK:
+                for job_id in job_ids:
+                    if job_id in state.JOBS:
+                        state.JOBS[job_id]["_proc"] = proc
+            for i in unfinished():
+                services._update_job(job_ids[i], status="RUNNING",
+                                     progress_message="Starting..." if i == 0 else f"Waiting for prompt {i} of {total}...")
+
+            assert proc.stderr is not None
+            for raw_line in proc.stderr:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith(_BATCH_ITEM_PREFIX):
+                    item = _parse_batch_item(line)
+                    if item is not None:
+                        finish(item["batch_index"], item)
+                    continue
+                progress = _parse_progress_line(line)
+                pending = unfinished()
+                if progress:
+                    if pending:
+                        services._update_job(job_ids[pending[0]], **progress)
+                elif "Job submitted" in line:
+                    match = re.search(r"Job submitted:\s*(\S+)", line)
+                    if match:
+                        remote_job_id = match.group(1)
+                        update_unfinished(remote_job_id=remote_job_id)
+                    update_unfinished(progress_stage="queue", progress_message="Waiting for worker...")
+                elif "Uploading" in line:
+                    update_unfinished(progress_stage="upload", progress_message="Uploading inputs...")
+
+            proc.wait()
+            assert proc.stdout is not None
+            stdout = proc.stdout.read()
+
+        classification = _classify_submit_stdout(stdout)
+        parsed = classification.parsed or {}
+        output = parsed.get("output") if isinstance(parsed.get("output"), dict) else {}
+        for entry in output.get("items") or []:
+            if isinstance(entry, dict) and isinstance(entry.get("batch_index"), int):
+                finish(entry["batch_index"], entry)
+        if classification.kind == "success":
+            fail_unfinished("The batch ended with no result for this prompt")
+        else:
+            error, extra = _batch_failure(classification, proc.returncode, stdout)
+            fail_unfinished(error, **extra)
+    except Exception as e:
+        fail_unfinished(str(e))
+    finally:
+        for path in (workflow_path, batch_path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
 
 def _job_view(job: dict[str, Any]) -> dict[str, Any]:
