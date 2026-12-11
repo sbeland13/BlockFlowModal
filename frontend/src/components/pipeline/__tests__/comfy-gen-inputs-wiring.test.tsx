@@ -69,11 +69,11 @@ beforeAll(() => {
   } as unknown as Parameters<typeof registerBlockDef>[0])
 })
 
-function blockElement(registerExecute: (fn: unknown) => void = vi.fn()) {
+function blockElement(registerExecute: (fn: unknown) => void = vi.fn(), setOutput = vi.fn()) {
   const Component = blockDef.component
   return (
     <Component
-      blockId="b1" inputs={{}} setOutput={vi.fn()} registerExecute={registerExecute as never}
+      blockId="b1" inputs={{}} setOutput={setOutput} registerExecute={registerExecute as never}
       setStatusMessage={vi.fn()} setExecutionStatus={vi.fn()} setOutputHint={vi.fn()}
       setHeaderActions={vi.fn()}
     />
@@ -265,5 +265,105 @@ describe('ComfyGen prompts when the Prompt Writer goes away', () => {
     expect(runCall).toBeDefined()
     const payload = JSON.parse(String((runCall![1] as RequestInit).body))
     expect(payload.overrides).toMatchObject({ '329.text': 'a red fox', '350.text': 'placeholder' })
+  })
+})
+
+describe('ComfyGen runs several prompts in one Modal worker', () => {
+  type Execute = (inputs: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>
+  type BatchBody = { workflow: unknown; endpoint_id?: string; items: Array<{ overrides?: Record<string, string>; file_inputs?: unknown }> }
+
+  beforeEach(() => {
+    seed('text_upstream', { '329.text': true, '350.text': true })
+    seed('text_field_source', { '329.text': 'w1', '350.text': 'w1' })
+    bindingMocks.sourceOptions = [{ value: '__manual__', label: 'Manual' }, WRITER]
+    pipelineMocks.pipeline.blocks = [{ id: 'w1', type: 'promptWriter' }, { id: 'b1', type: 'comfyGen' }]
+  })
+
+  async function runPrompts(prompts: string[], batchReply?: (body: BatchBody) => unknown) {
+    let execute: Execute | undefined
+    const setOutput = vi.fn()
+    render(blockElement((fn) => { execute = fn as Execute }, setOutput))
+    await screen.findByTestId('comfy-gen-inputs')
+    const batches: BatchBody[] = []
+    let nextJob = 0
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockImplementation((async (url: string, init?: RequestInit) => {
+      let body: unknown = { ok: true }
+      if (url.endsWith('/api/blocks/comfy_gen/run-batch')) {
+        const sent = JSON.parse(String(init!.body)) as BatchBody
+        batches.push(sent)
+        body = batchReply ? batchReply(sent) : { ok: true, job_ids: sent.items.map(() => `j${++nextJob}`) }
+      } else if (url.includes('/api/blocks/comfy_gen/status/')) {
+        const id = url.split('/').pop()
+        body = { job: { job_id: id, status: 'COMPLETED', local_image_url: `/outputs/${id}.png`, seed: 7 } }
+      } else if (url.includes('parse-workflow')) {
+        body = parseResponse
+      }
+      return new Response(JSON.stringify(body), { status: 200 })
+    }) as never)
+    const result = execute!({ prompt: prompts }, new AbortController().signal)
+    return { result, batches, setOutput, fetchMock }
+  }
+
+  const promptsSent = (batch: BatchBody) => batch.items.map((item) => item.overrides?.['329.text'])
+
+  test("the writer's prompts go to Modal as one batch and each result shows as it lands", async () => {
+    const { result, batches, setOutput, fetchMock } = await runPrompts(['a cat', 'a dog', 'a fox'])
+    await result
+
+    expect(batches).toHaveLength(1)
+    expect(promptsSent(batches[0])).toEqual(['a cat', 'a dog', 'a fox'])
+    expect(batches[0].items.map((item) => item.overrides?.['350.text'])).toEqual(['a cat', 'a dog', 'a fox'])
+    expect(batches[0].endpoint_id).toBe('ep')
+    expect(batches[0].workflow).toEqual({ '1': { class_type: 'SaveImage' } })
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/api/blocks/comfy_gen/run'))).toBe(false)
+    const images = setOutput.mock.calls.filter(([port]) => port === 'image').map(([, value]) => value)
+    expect(typeof images[0]).toBe('string')
+    expect(images.at(-1)).toEqual(expect.arrayContaining(['/outputs/j1.png', '/outputs/j2.png', '/outputs/j3.png']))
+    expect(images.at(-1)).toHaveLength(3)
+  })
+
+  test('the workers setting splits a batch evenly across that many workers', async () => {
+    seed('batch_workers', 2)
+
+    const { result, batches } = await runPrompts(['a', 'b', 'c'])
+    await result
+
+    expect(batches.map(promptsSent)).toEqual([['a', 'b'], ['c']])
+  })
+
+  test('an older parallel setting no longer spreads prompts over several workers', async () => {
+    seed('max_parallel', 5)
+
+    const { result, batches } = await runPrompts(['a', 'b', 'c'])
+    await result
+
+    expect(batches).toHaveLength(1)
+  })
+
+  test('with prompts from the writer, the workers setting can be changed', async () => {
+    renderBlock()
+
+    const picker = await screen.findByRole('combobox', { name: 'Modal workers' })
+    expect(picker).toHaveValue('1')
+    await userEvent.selectOptions(picker, '3')
+
+    expect(JSON.parse(sessionStorage.getItem('block_b1_batch_workers')!)).toBe(3)
+    expect(screen.getByText(/prompts from upstream blocks run on/i)).toBeInTheDocument()
+  })
+
+  test('without a writer or automation there is no workers setting', async () => {
+    bindingMocks.sourceOptions = [{ value: '__manual__', label: 'Manual' }]
+    pipelineMocks.pipeline.blocks = [{ id: 'b1', type: 'comfyGen' }]
+    renderBlock()
+
+    await screen.findByTestId('comfy-gen-inputs')
+    expect(screen.queryByRole('combobox', { name: 'Modal workers' })).not.toBeInTheDocument()
+  })
+
+  test('a batch the backend refuses fails each of its prompts with the reason', async () => {
+    const { result } = await runPrompts(['a', 'b'], () => ({ ok: false, error: 'Item 2: File not found' }))
+
+    await expect(result).rejects.toThrow('All 2 jobs failed')
   })
 })
