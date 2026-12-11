@@ -563,6 +563,33 @@ def _filename_from_url(url: str) -> str:
     return name
 
 
+def _model_key(filename: str) -> str:
+    return filename.replace("\\", "/")
+
+
+def volume_model_filenames() -> set[str] | None:
+    """Every model file the last volume listing saw, in any folder, or None
+    when there is no usable listing (so nothing can be ruled out)."""
+    data, _ = _read_cache_file()
+    if data.get("version") != 2:
+        return None
+    return {
+        _model_key(str(detail["filename"]))
+        for folder in _cache_folders(data)
+        for detail in _details_from_cache(data, folder)
+    }
+
+
+def still_missing_from_volume(filenames: list[str]) -> list[str]:
+    """`filenames` minus the ones the volume listing now has. A workflow
+    records what it was missing when it was prepared; this keeps that list
+    current after the user adds the files in Models."""
+    on_volume = volume_model_filenames()
+    if on_volume is None:
+        return list(filenames)
+    return [name for name in filenames if _model_key(name) not in on_volume]
+
+
 def _append_to_cache(folder: str, filename: str) -> None:
     data, fetched_at = _read_cache_file()
     folders = _cache_folders(data)

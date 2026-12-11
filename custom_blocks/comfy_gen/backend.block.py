@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import os
 import random
@@ -10,15 +11,17 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from backend import comfy_gen_cli, config, db, media_meta, services, state
+from backend import comfy_gen_cli, config, db, media_meta, model_routes, services, settings_store, state
 
 router = APIRouter()
 
@@ -336,8 +339,99 @@ _PREPARE_RESULT_FIELDS = (
     "missing_node_types", "downloaded_models", "missing_models",
 )
 _PREPARE_PROGRESS_RE = re.compile(r"^\[\d+s\]\s*")
+# Finished prepares kept in memory for GET /prepare-jobs (a running one is
+# never dropped). The saved workflow itself lives in Settings.
+_MAX_FINISHED_PREPARES = 20
+_UPLOADED_PRESET_PREFIX = "uploaded-"
 _prepare_jobs: dict[str, dict[str, Any]] = {}
 _prepare_lock = threading.Lock()
+
+
+def _uploaded_name(raw: Any) -> str | None:
+    """Display name for an uploaded workflow: its file name without `.json`."""
+    if not isinstance(raw, str):
+        return None
+    name = raw.strip()
+    if name.lower().endswith(".json"):
+        name = name[:-5].strip()
+    return name[:200] or None
+
+
+def _uploaded_preset_id(name: str) -> str:
+    """Stable Settings id for an uploaded workflow, so preparing the same file
+    again replaces its entry. ASCII only; names with no letters or digits
+    fall back to a hash of the name."""
+    ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_name.lower()).strip("-")[:60].strip("-")
+    if not slug:
+        slug = "workflow-" + hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
+    return _UPLOADED_PRESET_PREFIX + slug
+
+
+def _model_filenames(models: Any) -> list[str]:
+    names: list[str] = []
+    for model in models if isinstance(models, list) else []:
+        name = model.get("filename") if isinstance(model, dict) else model
+        if isinstance(name, str) and name:
+            names.append(name)
+    return names
+
+
+def _save_uploaded_workflow(name: str, result: dict[str, Any]) -> str:
+    """Store a prepared upload next to the installed presets; returns its id."""
+    preset_id = _uploaded_preset_id(name)
+
+    def strings(key: str) -> list[str]:
+        value = result.get(key)
+        return [str(v) for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+    blob = {
+        "workflows": [{"name": name, "json": result.get("workflow")}],
+        "recommendations": {"global": [], "workflows": {}},
+        "prepare": {
+            "source_format": result.get("source_format"),
+            "prepared_at": datetime.now(timezone.utc).isoformat(),
+            "installed_nodes": strings("installed_nodes"),
+            "downloaded_models": strings("downloaded_models"),
+            "missing_models": _model_filenames(result.get("missing_models")),
+            "missing_node_types": strings("missing_node_types"),
+        },
+    }
+    settings_store.record_installed_preset(
+        preset_id=preset_id,
+        version="uploaded",
+        workflow_json=json.dumps(blob, ensure_ascii=False),
+        source="uploaded",
+    )
+    return preset_id
+
+
+def _prune_finished_prepares() -> None:
+    """Drop the oldest finished prepares beyond the cap. Call with the lock held."""
+    finished = sorted(
+        (job for job in _prepare_jobs.values() if job.get("state") != "running"),
+        key=lambda job: job.get("started_at") or 0.0,
+        reverse=True,
+    )
+    for job in finished[_MAX_FINISHED_PREPARES:]:
+        _prepare_jobs.pop(job["prepare_id"], None)
+
+
+def _finish_prepare(prepare_id: str, outcome: dict[str, Any]) -> None:
+    """Record how a prepare ended; a named one that succeeded is saved."""
+    with _prepare_lock:
+        job = _prepare_jobs.get(prepare_id)
+        if job is None or job.get("state") == "cancelled":
+            return
+        name = job.get("name")
+    if outcome.get("state") == "done" and name and isinstance(outcome.get("result"), dict):
+        try:
+            outcome = {**outcome, "saved_preset_id": _save_uploaded_workflow(name, outcome["result"])}
+        except Exception as exc:
+            outcome = {**outcome, "save_error": f"Prepared, but saving the workflow failed: {exc}"[:1000]}
+    _set_prepare(prepare_id, **outcome)
+    with _prepare_lock:
+        _prune_finished_prepares()
 
 
 def _workflow_kind(workflow: Any) -> str:
@@ -424,7 +518,7 @@ def _run_prepare(prepare_id: str, cmd: list[str], endpoint_id: str, workflow_pat
             proc.wait(timeout=_PREPARE_TIMEOUT_SEC + 120)
             out.seek(0)
             stdout = out.read()
-        _set_prepare(prepare_id, **_prepare_outcome(proc.returncode, stdout, "\n".join(stderr_lines)))
+        _finish_prepare(prepare_id, _prepare_outcome(proc.returncode, stdout, "\n".join(stderr_lines)))
     except subprocess.TimeoutExpired:
         if proc is not None:
             proc.kill()
@@ -457,6 +551,8 @@ def prepare_workflow(payload: dict[str, Any] = {}) -> JSONResponse:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
     endpoint_id = str(payload.get("endpoint_id") or "").strip()
+    # A name (the uploaded file's) saves the prepared workflow for reuse.
+    name = _uploaded_name(payload.get("name"))
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tmp:
         json.dump(workflow, tmp, ensure_ascii=False)
     cmd = comfy_gen.command("prepare", tmp.name, "--timeout", str(_PREPARE_TIMEOUT_SEC))
@@ -473,8 +569,14 @@ def prepare_workflow(payload: dict[str, Any] = {}) -> JSONResponse:
         "error": None,
         "result": None,
         "endpoint_id": endpoint_id,
+        "name": name,
+        "started_at": time.time(),
+        "saved_preset_id": None,
+        "save_error": None,
+        "dismissed": False,
     }
     with _prepare_lock:
+        _prune_finished_prepares()
         _prepare_jobs[prepare_id] = job
     print(f"[comfy-gen] Prepare command: {' '.join(cmd)}", flush=True)
     threading.Thread(target=_run_prepare, args=(prepare_id, cmd, endpoint_id, tmp.name), daemon=True).start()
@@ -488,6 +590,48 @@ def prepare_status(prepare_id: str) -> JSONResponse:
         job = _prepare_jobs.get(prepare_id)
         if job is None:
             return JSONResponse({"ok": False, "error": "prepare job not found"}, status_code=404)
+        return JSONResponse({"ok": True, **_public_prepare(job)})
+
+
+@router.get("/prepare-jobs")
+def prepare_jobs() -> JSONResponse:
+    """Recent prepares, newest first, so a page opened later can follow a
+    running one or show how it ended. Workflow bodies are left out."""
+    with _prepare_lock:
+        jobs = sorted(
+            (job for job in _prepare_jobs.values() if not job.get("dismissed")),
+            key=lambda job: job.get("started_at") or 0.0,
+            reverse=True,
+        )
+        listed = []
+        for job in jobs:
+            entry = _public_prepare(job)
+            if isinstance(entry.get("result"), dict):
+                entry["result"] = {k: v for k, v in entry["result"].items() if k != "workflow"}
+                entry["result"]["missing_models"] = _still_missing_models(entry["result"].get("missing_models"))
+            listed.append(entry)
+    return JSONResponse({"ok": True, "jobs": listed})
+
+
+def _still_missing_models(models: Any) -> list[Any]:
+    """A finished prepare's missing models, less those added to the volume
+    since (the Presets page shows these long after the prepare ended)."""
+    if not isinstance(models, list):
+        return []
+    remaining = set(model_routes.still_missing_from_volume(_model_filenames(models)))
+    return [m for m in models if (m.get("filename") if isinstance(m, dict) else m) in remaining]
+
+
+@router.post("/prepare-dismiss/{prepare_id}")
+def prepare_dismiss(prepare_id: str) -> JSONResponse:
+    """Hide a finished prepare from GET /prepare-jobs."""
+    with _prepare_lock:
+        job = _prepare_jobs.get(prepare_id)
+        if job is None:
+            return JSONResponse({"ok": False, "error": "prepare job not found"}, status_code=404)
+        if job.get("state") == "running":
+            return JSONResponse({"ok": False, "error": "prepare is still running"}, status_code=409)
+        job["dismissed"] = True
         return JSONResponse({"ok": True, **_public_prepare(job)})
 
 

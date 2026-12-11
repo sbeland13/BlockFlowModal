@@ -1,5 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 
 // The ComfyGen block's "prepare on Modal" flow: a UI-format workflow upload is
 // held until the Modal worker installs its nodes/models onto the volume and
@@ -45,6 +46,12 @@ vi.mock('@/lib/settings/client', async (importOriginal) => {
 })
 
 import { blockDef } from '../custom_blocks/generated/comfy_gen'
+import {
+  getInstalledPreset,
+  listInstalledPresets,
+  notifyInstalledPresetsChanged,
+  type InstalledPresetSummary,
+} from '@/lib/settings/client'
 
 const UI_WORKFLOW = { nodes: [{ id: 1, type: 'KSampler' }], links: [] }
 const API_WORKFLOW = { '1': { class_type: 'KSampler', inputs: { seed: 1 } } }
@@ -152,7 +159,9 @@ describe('ComfyGen block: prepare a workflow on Modal', () => {
       {}, { timeout: 4000 },
     )).toBeInTheDocument()
     expect(callsTo('prepare-status')).toHaveLength(2)
-    expect(callsTo('prepare-workflow')[0].body).toEqual({ workflow: UI_WORKFLOW, endpoint_id: 'comfy-gen' })
+    expect(callsTo('prepare-workflow')[0].body).toEqual({
+      workflow: UI_WORKFLOW, endpoint_id: 'comfy-gen', name: 'my-ui-workflow.json',
+    })
     await waitFor(() => {
       expect(callsTo('parse-workflow').at(-1)?.body).toEqual({ workflow: API_WORKFLOW })
     })
@@ -211,4 +220,102 @@ describe('ComfyGen block: prepare a workflow on Modal', () => {
     expect(callsTo('prepare-workflow')[0].body).toEqual({ workflow: API_WORKFLOW, endpoint_id: 'comfy-gen' })
     expect(callsTo('parse-workflow')).toHaveLength(1)
   })
+
+  test('a prepared upload saved by the backend is loaded from the workflow list', async () => {
+    const saved: InstalledPresetSummary = {
+      preset_id: 'uploaded-my-ui-workflow', version: 'uploaded', disk_size_gb: null,
+      installed_at: '2026-12-10T10:00:00Z', updated_at: '2026-12-10T10:00:00Z',
+      workflows: [{ name: 'my-ui-workflow' }], source: 'uploaded',
+    }
+    vi.mocked(getInstalledPreset).mockResolvedValue({
+      ...saved,
+      workflow_json: [{ name: 'my-ui-workflow', json: API_WORKFLOW }],
+      recommendations: { global: [], workflows: {} },
+    })
+    api.statuses = [{ ...done(), saved_preset_id: 'uploaded-my-ui-workflow' }]
+    const prepareButton = await loadUiWorkflow()
+    vi.mocked(listInstalledPresets).mockResolvedValue([saved])
+
+    fireEvent.click(prepareButton)
+
+    await waitFor(() => expect(getInstalledPreset).toHaveBeenCalledWith('uploaded-my-ui-workflow'))
+    await waitFor(() => {
+      expect(JSON.parse(sessionStorage.getItem('block_b1_selected_preset') ?? '""')).toBe('uploaded-my-ui-workflow::0')
+    })
+    expect(JSON.parse(JSON.parse(sessionStorage.getItem('block_b1_workflow') ?? '""'))).toEqual(API_WORKFLOW)
+    expect(JSON.parse(sessionStorage.getItem('block_b1_workflow_name') ?? '""')).toBe('Uploaded · my-ui-workflow')
+    expect(await screen.findByRole('combobox')).toHaveTextContent('Uploaded · my-ui-workflow')
+    expect(screen.queryByRole('button', { name: 'Prepare on Modal' })).not.toBeInTheDocument()
+  })
+
+  test('if the saved workflow cannot be read back, the prepared workflow still loads', async () => {
+    vi.mocked(getInstalledPreset).mockRejectedValue(new Error('HTTP 500'))
+    api.statuses = [{ ...done(), saved_preset_id: 'uploaded-my-ui-workflow' }]
+    const prepareButton = await loadUiWorkflow()
+
+    fireEvent.click(prepareButton)
+
+    await waitFor(() => {
+      expect(JSON.parse(JSON.parse(sessionStorage.getItem('block_b1_workflow') ?? '""'))).toEqual(API_WORKFLOW)
+    })
+    expect(JSON.parse(sessionStorage.getItem('block_b1_workflow_name') ?? '""')).toBe('my-ui-workflow.json')
+  })
 })
+
+describe('ComfyGen block: workflow list', () => {
+  test('uploaded workflows are labelled as uploads next to the presets', async () => {
+    vi.mocked(listInstalledPresets).mockResolvedValue([
+      {
+        preset_id: 'mop-pro', version: '0.3.0', disk_size_gb: 40, installed_at: '', updated_at: '',
+        workflows: [{ name: 'T2I' }], source: 'registry',
+      },
+      {
+        preset_id: 'uploaded-krea', version: 'uploaded', disk_size_gb: null, installed_at: '', updated_at: '',
+        workflows: [{ name: 'krea-2-turbo-pid' }], source: 'uploaded',
+      },
+    ])
+    const user = userEvent.setup()
+    renderBlock()
+
+    await user.click(await screen.findByRole('combobox'))
+
+    const options = within(await screen.findByRole('listbox')).getAllByRole('option').map((o) => o.textContent)
+    expect(options).toEqual(['mop-pro · T2I', 'Uploaded · krea-2-turbo-pid'])
+  })
+
+  const mopPro: InstalledPresetSummary = {
+    preset_id: 'mop-pro', version: '0.3.0', disk_size_gb: 40, installed_at: '', updated_at: '',
+    workflows: [{ name: 'T2I' }], source: 'registry',
+  }
+  const krea: InstalledPresetSummary = {
+    preset_id: 'uploaded-krea', version: 'uploaded', disk_size_gb: null, installed_at: '', updated_at: '',
+    workflows: [{ name: 'krea-2-turbo-pid' }], source: 'uploaded',
+  }
+
+  test('opening the workflow list fetches it again, so new uploads show up', async () => {
+    vi.mocked(listInstalledPresets).mockResolvedValue([mopPro])
+    const user = userEvent.setup()
+    renderBlock()
+    const trigger = await screen.findByRole('combobox')
+    await waitFor(() => expect(listInstalledPresets).toHaveBeenCalledTimes(1))
+    vi.mocked(listInstalledPresets).mockResolvedValue([mopPro, krea])
+
+    await user.click(trigger)
+
+    await waitFor(() => expect(listInstalledPresets).toHaveBeenCalledTimes(2))
+    expect(await screen.findByRole('option', { name: 'Uploaded · krea-2-turbo-pid' })).toBeInTheDocument()
+  })
+
+  test('a change made on the Presets page refreshes the list, even when it was empty', async () => {
+    vi.mocked(listInstalledPresets).mockResolvedValue([])
+    renderBlock()
+    await waitFor(() => expect(listInstalledPresets).toHaveBeenCalledTimes(1))
+    expect(screen.queryByRole('combobox')).not.toBeInTheDocument()
+    vi.mocked(listInstalledPresets).mockResolvedValue([krea])
+
+    notifyInstalledPresetsChanged()
+
+    expect(await screen.findByRole('combobox')).toBeInTheDocument()
+  })
+})
+

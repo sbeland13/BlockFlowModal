@@ -46,7 +46,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from backend import comfy_gen_cli, config, preset_resolver, runpod_api, settings_store
+from backend import comfy_gen_cli, config, model_routes, preset_resolver, runpod_api, settings_store
 
 router = APIRouter()
 
@@ -157,7 +157,32 @@ def list_installed() -> JSONResponse:
         detail = settings_store.get_installed_preset(row["preset_id"])
         workflows = _normalize_stored_workflows(detail["workflow_json"]) if detail else []
         row["workflows"] = [{"name": w.get("name", "Default")} for w in workflows]
+        if row.get("source") == "uploaded":
+            row["prepare"] = _stored_prepare_summary(detail["workflow_json"] if detail else None)
     return JSONResponse({"installed": rows})
+
+
+def _stored_prepare_summary(raw: str | None) -> dict:
+    """What the Modal prepare left unresolved for an uploaded workflow, so
+    the Presets page can flag it without loading the workflow itself. Models
+    added to the volume since then are no longer listed."""
+    prepare: dict = {}
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except (ValueError, TypeError):
+        parsed = {}
+    if isinstance(parsed, dict) and isinstance(parsed.get("prepare"), dict):
+        prepare = parsed["prepare"]
+
+    def strings(value: Any) -> list[str]:
+        return [str(v) for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+    return {
+        "source_format": prepare.get("source_format"),
+        "prepared_at": prepare.get("prepared_at"),
+        "missing_models": model_routes.still_missing_from_volume(strings(prepare.get("missing_models"))),
+        "missing_node_types": strings(prepare.get("missing_node_types")),
+    }
 
 
 @router.get("/api/presets/installed/{preset_id}")
@@ -1559,7 +1584,11 @@ def refresh_installed_presets() -> dict[str, Any]:
     already-installed presets without forcing an uninstall + reinstall.
     """
     result: dict[str, Any] = {"refreshed": [], "skipped": [], "errors": []}
-    installed = settings_store.list_installed_presets()
+    # Uploaded workflows aren't in the registry; there is nothing to sync.
+    installed = [
+        row for row in settings_store.list_installed_presets()
+        if row.get("source") != "uploaded"
+    ]
     if not installed:
         return result
 

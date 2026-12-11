@@ -29,6 +29,7 @@ import {
   getEndpoint,
   getInstalledPreset,
   listInstalledPresets,
+  subscribeInstalledPresetsChanged,
   type InstalledPresetSummary,
   type WorkflowSetting,
 } from '@/lib/settings/client'
@@ -522,6 +523,12 @@ function parsePresetSelection(selection: string): { presetId: string; workflowId
     presetId: selection.slice(0, sepIdx),
     workflowIdx: parseInt(selection.slice(sepIdx + 2), 10) || 0,
   }
+}
+
+// Workflow list label: "<preset id> · <workflow>" for registry presets,
+// "Uploaded · <workflow>" for the user's own prepared uploads.
+function presetWorkflowLabel(preset: { preset_id: string; source?: string }, workflowName: string): string {
+  return preset.source === 'uploaded' ? `Uploaded · ${workflowName}` : `${preset.preset_id} · ${workflowName}`
 }
 
 function isPresetSummaryNewer(summaryUpdatedAt: string | undefined, appliedUpdatedAt: string): boolean {
@@ -1478,57 +1485,31 @@ function ComfyGenBlock({
     await applyLoadedWorkflow(text, file.name)
   }, [applyLoadedWorkflow])
 
-  const runPrepare = useCallback(async (source: { json: string; name: string; pending: boolean }) => {
-    prepareAbortRef.current?.abort()
-    const ctrl = new AbortController()
-    prepareAbortRef.current = ctrl
-    setPrepareSummary('')
-    setWorkflowError('')
+  // The installed-preset list (cheap GET from local Settings). The pipeline
+  // stays mounted while other pages are open, so it is fetched again when the
+  // workflow list opens and when the Presets page reports a change. Only the
+  // latest request's answer is kept.
+  const presetsRequestRef = useRef(0)
+  const refreshInstalledPresets = useCallback(async (opts?: { clearOnError?: boolean }) => {
+    const request = ++presetsRequestRef.current
     try {
-      const started = await startPrepare(JSON.parse(source.json), endpointId, ctrl.signal)
-      setPrepareStatus(started)
-      const final = await pollPrepare(started.prepare_id, { signal: ctrl.signal, onUpdate: setPrepareStatus })
-      if (final.state !== 'done' || !final.result) return
-      const result = final.result
-      if (source.pending) {
-        setPendingUiWorkflow(null)
-        await applyLoadedWorkflow(JSON.stringify(result.workflow, null, 2), source.name)
-      }
-      setPrepareSummary(summarizePrepare(result))
-      setMissingModels(result.missing_models.length > 0
-        ? result.missing_models.map((m) => ({ ...m, class_type: m.class_type ?? '' }))
-        : null)
-    } catch (err) {
-      if (ctrl.signal.aborted) return
-      setPrepareStatus({
-        prepare_id: '', state: 'error', message: '', source_format: source.pending ? 'ui' : 'api',
-        remote_job_id: null, error: err instanceof Error ? err.message : String(err), result: null,
-      })
+      const presets = await listInstalledPresets()
+      if (request === presetsRequestRef.current) setInstalledPresets(presets)
+    } catch {
+      if (opts?.clearOnError && request === presetsRequestRef.current) setInstalledPresets([])
     }
-  }, [endpointId, applyLoadedWorkflow])
-
-  const handleCancelPrepare = useCallback(async () => {
-    const prepareId = prepareStatus?.prepare_id
-    prepareAbortRef.current?.abort()
-    if (!prepareId) { setPrepareStatus(null); return }
-    try {
-      setPrepareStatus(await cancelPrepare(prepareId))
-    } catch (err) {
-      setPrepareStatus((cur) => cur && { ...cur, state: 'error', error: err instanceof Error ? err.message : String(err) })
-    }
-  }, [prepareStatus])
-
-  // Refresh the installed-preset list on mount + whenever the user mounts
-  // (cheap GET; the data is from local Settings).
-  useEffect(() => {
-    listInstalledPresets().then(setInstalledPresets).catch(() => setInstalledPresets([]))
   }, [])
+  useEffect(() => {
+    void refreshInstalledPresets({ clearOnError: true })
+    return subscribeInstalledPresetsChanged(() => { void refreshInstalledPresets() })
+  }, [refreshInstalledPresets])
 
   // sgs-ui-chf: presetSelection encodes "<preset_id>::<workflow_index>" so the
   // dropdown can show one entry per (preset, workflow) pair without changing
   // shadcn Select's single-string value contract.
-  const handleApplyPreset = useCallback(async (selection: string, opts?: { preserveOverrides?: boolean }) => {
-    if (!selection) return
+  // Resolves true once the workflow is loaded, false when it could not be.
+  const handleApplyPreset = useCallback(async (selection: string, opts?: { preserveOverrides?: boolean }): Promise<boolean> => {
+    if (!selection) return false
     const { presetId, workflowIdx } = parsePresetSelection(selection)
     setPresetApplyError('')
     setPresetApplying(true)
@@ -1538,12 +1519,12 @@ function ComfyGenBlock({
       const chosen = flows[workflowIdx]
       if (!chosen) {
         setPresetApplyError(`preset '${presetId}' has no workflow at index ${workflowIdx}`)
-        return
+        return false
       }
       const json = JSON.stringify(chosen.json, null, 2)
       resetRuntimeFromBlock(blockId, { preserveOutputHint: true })
       setWorkflowJson(json)
-      setWorkflowName(`${presetId} · ${chosen.name}`)
+      setWorkflowName(presetWorkflowLabel(detail, chosen.name))
       setAppliedPresetUpdatedAt(detail.updated_at || '')
       // sgs-ui-fmy: surface author recommendations next to the workflow
       // line. recommendations.workflows is keyed by the workflow's display
@@ -1563,12 +1544,66 @@ function ComfyGenBlock({
       if (detectedType === 'image' || detectedType === 'video') {
         setOutput(detectedType, makePendingOutput(detectedType))
       }
+      return true
     } catch (err) {
       setPresetApplyError(err instanceof Error ? err.message : String(err))
+      return false
     } finally {
       setPresetApplying(false)
     }
   }, [blockId, parseWorkflow, resetRuntimeFromBlock, setOutput, setWorkflowJson, setWorkflowName, setAppliedPresetUpdatedAt, setPresetRecommendations, setWorkflowSettings])
+
+  const runPrepare = useCallback(async (source: { json: string; name: string; pending: boolean }) => {
+    prepareAbortRef.current?.abort()
+    const ctrl = new AbortController()
+    prepareAbortRef.current = ctrl
+    setPrepareSummary('')
+    setWorkflowError('')
+    try {
+      // An upload is sent with its file name: the backend then saves the
+      // prepared workflow, which lists it here and under Presets.
+      const started = await startPrepare(
+        JSON.parse(source.json), endpointId, ctrl.signal, source.pending ? { name: source.name } : {},
+      )
+      setPrepareStatus(started)
+      const final = await pollPrepare(started.prepare_id, { signal: ctrl.signal, onUpdate: setPrepareStatus })
+      if (final.state !== 'done' || !final.result) return
+      const result = final.result
+      if (source.pending) {
+        setPendingUiWorkflow(null)
+        const savedSelection = final.saved_preset_id ? `${final.saved_preset_id}::0` : ''
+        if (savedSelection) {
+          void refreshInstalledPresets()
+          setSelectedPresetId(savedSelection)
+        }
+        const loadedFromList = savedSelection ? await handleApplyPreset(savedSelection) : false
+        if (!loadedFromList) {
+          await applyLoadedWorkflow(JSON.stringify(result.workflow, null, 2), source.name)
+        }
+      }
+      setPrepareSummary(summarizePrepare(result))
+      setMissingModels(result.missing_models.length > 0
+        ? result.missing_models.map((m) => ({ ...m, class_type: m.class_type ?? '' }))
+        : null)
+    } catch (err) {
+      if (ctrl.signal.aborted) return
+      setPrepareStatus({
+        prepare_id: '', state: 'error', message: '', source_format: source.pending ? 'ui' : 'api',
+        remote_job_id: null, error: err instanceof Error ? err.message : String(err), result: null,
+      })
+    }
+  }, [endpointId, applyLoadedWorkflow, handleApplyPreset, setSelectedPresetId, refreshInstalledPresets])
+
+  const handleCancelPrepare = useCallback(async () => {
+    const prepareId = prepareStatus?.prepare_id
+    prepareAbortRef.current?.abort()
+    if (!prepareId) { setPrepareStatus(null); return }
+    try {
+      setPrepareStatus(await cancelPrepare(prepareId))
+    } catch (err) {
+      setPrepareStatus((cur) => cur && { ...cur, state: 'error', error: err instanceof Error ? err.message : String(err) })
+    }
+  }, [prepareStatus])
 
   const handlePngFile = useCallback(async (file: File) => {
     setWorkflowError('')
@@ -2425,6 +2460,7 @@ function ComfyGenBlock({
           <div className="flex items-center gap-2">
             <Select
               value={selectedPresetId}
+              onOpenChange={(open) => { if (open) void refreshInstalledPresets() }}
               onValueChange={(v) => {
                 setSelectedPresetId(v)
                 handleApplyPreset(v)
@@ -2441,7 +2477,7 @@ function ComfyGenBlock({
                       value={`${p.preset_id}::${i}`}
                       className="text-xs"
                     >
-                      {p.preset_id} · {w.name}
+                      {presetWorkflowLabel(p, w.name)}
                     </SelectItem>
                   ))
                 )}
