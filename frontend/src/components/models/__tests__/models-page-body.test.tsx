@@ -400,4 +400,31 @@ describe('ModelsPageBody', () => {
     })
     expect(await within(dialog).findByText(/Download complete/i)).toBeInTheDocument()
   })
+
+  test('a CivitAI download link from civitai.red downloads that version and file', async () => {
+    vi.mocked(client.listModels).mockResolvedValue(listResponse([]))
+    vi.mocked(client.downloadModel).mockResolvedValue(progress({
+      state: 'queued', folder: 'loras', filename: 'lora.safetensors', progress_percent: 0,
+    }))
+    const user = userEvent.setup()
+
+    renderPage()
+    await screen.findByText(/No models on the endpoint yet/i)
+    await user.click(screen.getAllByRole('button', { name: /Add model/i })[0])
+    const dialog = await screen.findByRole('dialog', { name: /Add model/i })
+
+    await user.type(
+      within(dialog).getByLabelText(/Model source/i),
+      'https://civitai.red/api/download/models/3191538?fileId=3072276',
+    )
+    await user.click(within(dialog).getByRole('button', { name: /^Download$/i }))
+
+    expect(client.downloadModel).toHaveBeenCalledWith({
+      source: 'civitai',
+      version_id: 3191538,
+      file_id: 3072276,
+      folder: 'loras',
+      filename: undefined,
+    })
+  })
 })

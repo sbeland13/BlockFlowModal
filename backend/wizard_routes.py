@@ -497,7 +497,7 @@ def quickstart_preset() -> JSONResponse:
 
     Resolution order:
       1. Walk the manifest in ascending size order, return the first whose
-         models[*].url doesn't reference civitai.com (`fallback=False`).
+         models[*].url isn't on a CivitAI domain (`fallback=False`).
       2. If picker returned nothing (registry unreachable or every preset
          requires CivitAI): try the hardcoded fallback id against the
          manifest cache, return with `fallback=True`.

@@ -97,6 +97,8 @@ def _public_download_state() -> dict[str, Any]:
 class DownloadRequest(BaseModel):
     source: str = Field(description="'civitai' | 'url'")
     version_id: int | None = None
+    # One file of the version (a download link's ?fileId=); else its main file.
+    file_id: int | None = None
     url: str | None = None
     filename: str | None = None
     base_model: str | None = None
@@ -478,6 +480,26 @@ def delete_loras_route(body: DeleteRequest) -> JSONResponse:
     return JSONResponse({"results": out}, status_code=status)
 
 
+def civitai_file_for_download(
+    version_id: int, file_id: int, custom_name: str | None,
+) -> tuple[civitai_client.CivitAIVersionMetadata, str]:
+    """Metadata and the name to save one CivitAI file under; the worker fetches
+    a CivitAI file by its name. 400 when the version has no such file, 502 when
+    CivitAI can't be asked (falling back to the main file could fetch the wrong
+    one). Shared by the LoRAs and Models download routes."""
+    try:
+        return civitai_client.resolve_version_file(
+            version_id, file_id, custom_name=custom_name, api_key=config.CIVITAI_API_KEY,
+        )
+    except civitai_client.CivitAIRefError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not look up file {file_id} of CivitAI version {version_id}: {exc}",
+        ) from exc
+
+
 @router.post("/api/loras/download")
 def download_lora_route(body: DownloadRequest) -> JSONResponse:
     """Kick off an async download. Returns 202 with the queued state.
@@ -500,16 +522,21 @@ def download_lora_route(body: DownloadRequest) -> JSONResponse:
             if body.version_id is None:
                 raise HTTPException(status_code=400, detail="civitai source requires version_id")
             meta: civitai_client.CivitAIVersionMetadata | None = None
-            try:
-                meta = civitai_client.fetch_version_metadata(
-                    body.version_id, api_key=config.CIVITAI_API_KEY,
-                )
-            except Exception:
-                meta = None  # graceful — proceed without enrichment
-            filename = body.filename \
-                or (meta.primary_file_name if meta else None) \
-                or f"civitai_{body.version_id}.safetensors"
             entry = {"source": "civitai", "version_id": body.version_id, "dest": "loras"}
+            if body.file_id is not None:
+                # The worker picks a CivitAI file by name, so name the one asked for.
+                meta, filename = civitai_file_for_download(body.version_id, body.file_id, body.filename)
+                entry["filename"] = filename
+            else:
+                try:
+                    meta = civitai_client.fetch_version_metadata(
+                        body.version_id, api_key=config.CIVITAI_API_KEY,
+                    )
+                except Exception:
+                    meta = None  # graceful — proceed without enrichment
+                filename = body.filename \
+                    or (meta.primary_file_name if meta else None) \
+                    or f"civitai_{body.version_id}.safetensors"
             source = "civitai"
             source_id = str(body.version_id)
         elif body.source == "url":

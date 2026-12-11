@@ -1025,6 +1025,7 @@ function DownloadDialogContent({
         initial = await downloadLora({
           source: 'civitai',
           version_id: civitai.versionId,
+          file_id: civitai.fileId,
           filename: filename.trim() || undefined,
         })
       } else if (detectedSource !== 'civitai') {

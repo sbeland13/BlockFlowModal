@@ -720,6 +720,7 @@ function DownloadDialog({
         setProgress(await downloadModel({
           source: 'civitai',
           version_id: civitai.versionId,
+          file_id: civitai.fileId,
           folder,
           filename: filename.trim() || undefined,
         }))

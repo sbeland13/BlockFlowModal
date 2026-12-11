@@ -33,7 +33,7 @@ export type DeleteResult = {
 }
 
 export type DownloadRequest =
-  | { source: 'civitai'; version_id: number; filename?: string; base_model?: string }
+  | { source: 'civitai'; version_id: number; file_id?: number; filename?: string; base_model?: string }
   | { source: 'url'; url: string; filename?: string; base_model?: string }
 
 export type SetSourceRequest = {
@@ -153,16 +153,37 @@ export async function setSource(req: SetSourceRequest): Promise<{ ok: boolean; l
 
 // ---- pure helpers (testable without HTTP) ----
 
+// CivitAI's own domains since April 2026: civitai.com (SFW), civitai.red
+// (mature content) and civitai.green (redirects to civitai.com). One account
+// and one set of model ids across all three.
+const CIVITAI_HOSTS = ['civitai.com', 'civitai.red', 'civitai.green']
+
+function isCivitaiHost(host: string): boolean {
+  const h = host.toLowerCase()
+  return CIVITAI_HOSTS.some((c) => h === c || h.endsWith(`.${c}`))
+}
+
+function positiveId(raw: string | null | undefined): number | null {
+  if (raw == null || !/^\d+$/.test(raw)) return null
+  const n = Number(raw)
+  return n > 0 ? n : null
+}
+
 /**
  * Parse a user-supplied CivitAI reference into a version_id.
  * Mirrors backend.civitai_client.parse_civitai_ref.
  *
- * Returns null on unrecognized input. Returns {versionId} when a
- * concrete version id can be extracted, or {modelId, needsLatest: true}
- * when the URL refers to a model with no explicit version.
+ * Accepts a bare version id, a model page link (/models/<id>[?modelVersionId=]),
+ * a download link (/api/download/models/<vid>[?fileId=]) or an API link
+ * (/api/v1/model-versions/<vid>), on any CivitAI domain.
+ *
+ * Returns null on unrecognized input. Returns {versionId} (plus fileId when a
+ * download link names one file of the version) when a concrete version id can
+ * be extracted, or {modelId, needsLatest: true} when the URL refers to a model
+ * with no explicit version.
  */
 export type CivitaiParsed =
-  | { versionId: number }
+  | { versionId: number; fileId?: number }
   | { modelId: number; needsLatest: true }
 
 export function parseCivitaiInput(raw: string): CivitaiParsed | null {
@@ -178,8 +199,18 @@ export function parseCivitaiInput(raw: string): CivitaiParsed | null {
   } catch {
     return null
   }
-  if (!parsed.hostname.endsWith('civitai.com')) return null
+  if (!isCivitaiHost(parsed.hostname)) return null
   const parts = parsed.pathname.split('/').filter(Boolean)
+  const versionLink = parts[0] === 'api'
+    && ((parts[1] === 'download' && parts[2] === 'models') || (parts[1] === 'v1' && parts[2] === 'model-versions'))
+  if (versionLink) {
+    const versionId = positiveId(parts[3])
+    if (versionId === null) return null
+    const fileRaw = parsed.searchParams.get('fileId')
+    if (fileRaw === null) return { versionId }
+    const fileId = positiveId(fileRaw)
+    return fileId === null ? null : { versionId, fileId }
+  }
   if (parts.length < 2 || parts[0] !== 'models') return null
   const modelId = Number(parts[1])
   if (!Number.isInteger(modelId) || modelId <= 0) return null
